@@ -155,50 +155,35 @@ button,
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 14px;
+  gap: 10px;
   padding-inline: 24px;
   padding-block: 32px;
   text-align: center;
 }
 
-.loading-quote-block {
-  margin: 0;
-  max-inline-size: 44ch;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 8px;
+.loading-spinner {
+  inline-size: 16px;
+  block-size: 16px;
+  border-radius: 50%;
+  border: 1.5px solid var(--border);
+  border-block-start-color: var(--text-secondary);
 }
 
-.loading-quote {
-  margin: 0;
-  font-size: 14px;
-  font-weight: 500;
-  line-height: 1.5;
-  color: var(--text-primary);
-  text-wrap: balance;
+@keyframes loading-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
-.loading-attribution {
-  font-size: 12px;
-  color: var(--text-muted);
-  letter-spacing: 0.01em;
+@media (prefers-reduced-motion: no-preference) {
+  .loading-spinner {
+    animation: loading-spin 700ms linear infinite;
+  }
 }
 
-.loading-status-line {
-  margin: 0;
-  max-inline-size: 44ch;
-  font-size: 13.5px;
-  font-weight: 500;
-  line-height: 1.5;
-  color: var(--text-primary);
-  text-wrap: balance;
-}
-
-.loading-sublabel {
-  font-size: 11px;
-  color: var(--text-muted);
-  letter-spacing: 0.02em;
+.loading-label {
+  font-size: 12.5px;
+  color: var(--text-secondary);
 }
 
 /* Top Repository & Worktree Bar */

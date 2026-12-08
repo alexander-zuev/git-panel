@@ -28,11 +28,7 @@ import {
   type DiffCallbacks,
   type DiffTab,
 } from "./diff-renderer.ts";
-import {
-  pickRandomLoadingEntry,
-  renderLoadingScreen,
-  type LoadingEntry,
-} from "./loading-screen.ts";
+import { renderLoadingScreen } from "./loading-screen.ts";
 import {
   canCommitChanges,
   renderChangesFooter,
@@ -103,7 +99,6 @@ type ClientState = {
   sidebarWidthPx: number;
   busy: boolean;
   hydratingRepos: boolean;
-  loadingEntry: LoadingEntry;
   loadingDiffs: boolean;
   loadingFullKey: string | null;
   confirmRestoreAll: boolean;
@@ -154,7 +149,6 @@ const state: ClientState = {
   sidebarWidthPx: 340,
   busy: false,
   hydratingRepos: true,
-  loadingEntry: pickRandomLoadingEntry(),
   loadingDiffs: false,
   loadingFullKey: null,
   confirmRestoreAll: false,
@@ -176,11 +170,6 @@ let suppressScrollSyncUntil = 0;
 let refreshSeq = 0;
 let draftSaveTimer: number | null = null;
 let refreshOpenRepoPopoverList: (() => void) | null = null;
-
-function basenameOf(path: string): string {
-  const parts = path.replace(/[\\/]+$/, "").split(/[\\/]/);
-  return parts[parts.length - 1] || path;
-}
 
 function prefersReducedMotion(): boolean {
   return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -696,7 +685,6 @@ async function refreshRepo(repoPath?: string, silent = false): Promise<void> {
 
   if (!silent) {
     if (switchingRepo) {
-      state.loadingEntry = pickRandomLoadingEntry(state.loadingEntry);
       state.status = null;
       state.diffs = [];
       state.pinnedFileTabs = [];
@@ -1989,13 +1977,7 @@ function renderLoadingOrWorkspace(): void {
 
     const isLoadingRepo = state.busy || state.hydratingRepos;
     if (isLoadingRepo) {
-      const sublabel =
-        state.loadingEntry.kind === "quote"
-          ? state.activeRepo
-            ? `Loading ${basenameOf(state.activeRepo)}…`
-            : "Loading Git Panel…"
-          : undefined;
-      dom.loadingSlot.appendChild(renderLoadingScreen(state.loadingEntry, sublabel));
+      dom.loadingSlot.appendChild(renderLoadingScreen("Loading Git Panel…"));
     } else {
       const empty = document.createElement("div");
       empty.className = "empty-pane";
