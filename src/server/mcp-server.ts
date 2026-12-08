@@ -19,7 +19,7 @@ import {
 } from "../infrastructure/git-cli.ts";
 import { createPrefsStore } from "../infrastructure/prefs-store.ts";
 
-const APP_URI = "ui://git-diff-tree/app.html";
+const APP_URI = "ui://git-panel/app.html";
 const APP_MIME_TYPE = "text/html;profile=mcp-app";
 
 const APP_ONLY_META = {
@@ -30,8 +30,8 @@ const ENTRYPOINT_META = {
   ui: { resourceUri: APP_URI },
   "com.google.antigravity/ui": {
     entrypoints: [
-      { type: "aux_pane", title: "Git Diff" },
-      { type: "global", title: "Git Diff" },
+      { type: "aux_pane", title: "Git Panel" },
+      { type: "global", title: "Git Panel" },
     ],
   },
 } as const;
@@ -44,7 +44,7 @@ type ServerConfig = {
 
 function parseConfig(argv: ReadonlyArray<string>, env: NodeJS.ProcessEnv): ServerConfig {
   const currentDir = dirname(fileURLToPath(import.meta.url));
-  let dataDir = join(homedir(), ".gemini", "antigravity", "plugin_data", "git-diff-tree");
+  let dataDir = join(homedir(), ".gemini", "antigravity", "plugin_data", "git-panel");
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i] ?? "";
@@ -62,8 +62,8 @@ function parseConfig(argv: ReadonlyArray<string>, env: NodeJS.ProcessEnv): Serve
     }
   }
 
-  const htmlPath = env["GIT_DIFF_TREE_HTML"]?.trim() || join(currentDir, "app.html");
-  const rawScanDirs = env["GIT_DIFF_TREE_SCAN_DIRS"]?.trim() ?? "";
+  const htmlPath = env["GIT_PANEL_HTML"]?.trim() || join(currentDir, "app.html");
+  const rawScanDirs = env["GIT_PANEL_SCAN_DIRS"]?.trim() ?? "";
   const scanDirs = rawScanDirs
     ? rawScanDirs
         .split(":")
@@ -101,12 +101,12 @@ async function main(): Promise<void> {
   const prefsStore = createPrefsStore(config.dataDir);
 
   const server = new McpServer(
-    { name: "git-diff-tree", version: "1.1.0" },
+    { name: "git-panel", version: "1.0.0" },
     { capabilities: { resources: {}, tools: {} } },
   );
 
   server.registerResource(
-    "Git Diff Tree App",
+    "Git Panel App",
     APP_URI,
     {
       mimeType: APP_MIME_TYPE,
@@ -130,11 +130,11 @@ async function main(): Promise<void> {
   );
 
   server.registerTool(
-    "open_git_diff",
+    "open_git_panel",
     {
-      title: "Git Diff",
+      title: "Git Panel",
       description:
-        "Open the Zed-style Git Diff Tree panel with collapsible Staged/Unstaged groups, compact directory tree, and stacked project diff.",
+        "Open the Zed-style Git Panel with collapsible Staged/Unstaged groups, compact directory tree, and stacked project diff.",
       inputSchema: {
         repoPath: z
           .string()
@@ -208,8 +208,8 @@ async function main(): Promise<void> {
           : null;
 
         const summary = status
-          ? `Opened Git Diff Tree for ${status.repoName} (${status.branch.head}): ${status.totalFiles} changed files (+${status.totalAdded} -${status.totalRemoved}).`
-          : "Opened Git Diff Tree. Pick a repository or worktree from the switcher.";
+          ? `Opened Git Panel for ${status.repoName} (${status.branch.head}): ${status.totalFiles} changed files (+${status.totalAdded} -${status.totalRemoved}).`
+          : "Opened Git Panel. Pick a repository or worktree from the switcher.";
 
         return {
           content: [{ type: "text", text: summary }],

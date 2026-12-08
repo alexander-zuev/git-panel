@@ -1,17 +1,17 @@
 {
-  "name": "git-diff-tree",
-  "displayName": "Git Diff Tree",
+  "name": "git-panel",
+  "displayName": "Git Panel",
   "version": "1.0.0",
-  "description": "Zed-style Git changes panel and stacked project diff for Antigravity with collapsible Staged/Unstaged grouping, compact directory tree, word-level diffs, and file or hunk staging.",
+  "description": "Zed-style Git panel and stacked project diff for Antigravity with collapsible Staged/Unstaged grouping, compact directory tree, word-level diffs, and file or hunk staging.",
   "author": {
     "name": "Alexander Zuev",
     "url": "https://github.com/alexander-zuev"
   },
-  "homepage": "https://github.com/alexander-zuev/git-diff-tree",
-  "repository": "https://github.com/alexander-zuev/git-diff-tree",
+  "homepage": "https://github.com/alexander-zuev/git-panel",
+  "repository": "https://github.com/alexander-zuev/git-panel",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Open the Git Diff Tree for the active repository",
+    "Open Git Panel for the active repository",
     "Inspect staged and unstaged changes grouped as a directory tree",
     "Review the stacked project diff across modified files"
   ]

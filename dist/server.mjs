@@ -37936,7 +37936,7 @@ async function unstagePaths(repoPath, paths) {
 }
 async function applyHunkPatch(repoPath, patch, direction) {
   const root = await resolveRepoRoot(repoPath);
-  const dir = await mkdtemp(join(tmpdir(), "git-diff-tree-patch-"));
+  const dir = await mkdtemp(join(tmpdir(), "git-panel-patch-"));
   const patchFile = join(dir, "hunk.patch");
   try {
     await writeFile(patchFile, patch, "utf8");
@@ -38232,7 +38232,7 @@ function createPrefsStore(dataDir) {
 }
 
 // src/server/mcp-server.ts
-var APP_URI = "ui://git-diff-tree/app.html";
+var APP_URI = "ui://git-panel/app.html";
 var APP_MIME_TYPE = "text/html;profile=mcp-app";
 var APP_ONLY_META = {
   ui: { visibility: ["app"] }
@@ -38241,14 +38241,14 @@ var ENTRYPOINT_META = {
   ui: { resourceUri: APP_URI },
   "com.google.antigravity/ui": {
     entrypoints: [
-      { type: "aux_pane", title: "Git Diff" },
-      { type: "global", title: "Git Diff" }
+      { type: "aux_pane", title: "Git Panel" },
+      { type: "global", title: "Git Panel" }
     ]
   }
 };
 function parseConfig(argv, env) {
   const currentDir = dirname2(fileURLToPath(import.meta.url));
-  let dataDir = join3(homedir2(), ".gemini", "antigravity", "plugin_data", "git-diff-tree");
+  let dataDir = join3(homedir2(), ".gemini", "antigravity", "plugin_data", "git-panel");
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i] ?? "";
     if (arg.startsWith("--data-dir=")) {
@@ -38264,8 +38264,8 @@ function parseConfig(argv, env) {
       }
     }
   }
-  const htmlPath = env["GIT_DIFF_TREE_HTML"]?.trim() || join3(currentDir, "app.html");
-  const rawScanDirs = env["GIT_DIFF_TREE_SCAN_DIRS"]?.trim() ?? "";
+  const htmlPath = env["GIT_PANEL_HTML"]?.trim() || join3(currentDir, "app.html");
+  const rawScanDirs = env["GIT_PANEL_SCAN_DIRS"]?.trim() ?? "";
   const scanDirs = rawScanDirs ? rawScanDirs.split(":").map((s) => s.trim()).filter(Boolean) : [];
   return { dataDir, htmlPath, scanDirs };
 }
@@ -38294,11 +38294,11 @@ async function main() {
   const config2 = parseConfig(process.argv.slice(2), process.env);
   const prefsStore = createPrefsStore(config2.dataDir);
   const server = new McpServer(
-    { name: "git-diff-tree", version: "1.1.0" },
+    { name: "git-panel", version: "1.0.0" },
     { capabilities: { resources: {}, tools: {} } }
   );
   server.registerResource(
-    "Git Diff Tree App",
+    "Git Panel App",
     APP_URI,
     {
       mimeType: APP_MIME_TYPE,
@@ -38321,10 +38321,10 @@ async function main() {
     }
   );
   server.registerTool(
-    "open_git_diff",
+    "open_git_panel",
     {
-      title: "Git Diff",
-      description: "Open the Zed-style Git Diff Tree panel with collapsible Staged/Unstaged groups, compact directory tree, and stacked project diff.",
+      title: "Git Panel",
+      description: "Open the Zed-style Git Panel with collapsible Staged/Unstaged groups, compact directory tree, and stacked project diff.",
       inputSchema: {
         repoPath: external_exports.string().optional().describe("Optional path to a Git repository, worktree, or subdirectory."),
         scope: external_exports.enum(["uncommitted", "branch"]).optional().describe("Diff scope: uncommitted working-tree changes or branch diff against base.")
@@ -38381,7 +38381,7 @@ async function main() {
           recentRepos: nextRecent
         });
         const status = activeRepo ? await getRepoStatus(activeRepo, effectiveScope, effectivePrefs.baseBranch) : null;
-        const summary = status ? `Opened Git Diff Tree for ${status.repoName} (${status.branch.head}): ${status.totalFiles} changed files (+${status.totalAdded} -${status.totalRemoved}).` : "Opened Git Diff Tree. Pick a repository or worktree from the switcher.";
+        const summary = status ? `Opened Git Panel for ${status.repoName} (${status.branch.head}): ${status.totalFiles} changed files (+${status.totalAdded} -${status.totalRemoved}).` : "Opened Git Panel. Pick a repository or worktree from the switcher.";
         return {
           content: [{ type: "text", text: summary }],
           structuredContent: {

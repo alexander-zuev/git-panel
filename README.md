@@ -1,6 +1,6 @@
-# Git Diff Tree
+# Git Panel
 
-A Zed-style Git changes panel and stacked project diff plugin (MCP App) for [Google Antigravity](https://antigravity.google).
+A Zed-style Git panel and stacked project diff plugin (MCP App) for [Google Antigravity](https://antigravity.google).
 
 ## Features
 
@@ -10,6 +10,7 @@ A Zed-style Git changes panel and stacked project diff plugin (MCP App) for [Goo
 - **Stacked Project Diff with tabs:** Browse `Uncommitted Changes`, `Unstaged Changes`, `Staged Changes`, branch diffs (`Branch vs <base>`), and single-file diff tabs (`Cmd/Ctrl+click` or right-click → `Open File Diff`).
 - **Word-level diffs & layouts:** Switch between Unified and Split views with intra-line word highlights, `p`/`n` hunk navigation, scroll sync with the tree, and auto-collapse on stage.
 - **Worktree-aware switcher:** Discovers linked Git worktrees (`git worktree list`), groups repos into **Active** (dirty or open workspace root) and **Inactive / Clean**, sorts by recency, and cycles with `‹` / `›` (`[` / `]`).
+- **`/git-panel` slash skill:** Run `/git-panel` inside any project or worktree conversation to open the side pane directly on that conversation's active repository.
 - **Large-repo protection:** Handles NUL-delimited filenames (spaces, unicode, renames), binary files, unborn repos, detached HEAD, auto-collapsed huge directories, and 400-line per-file truncation with on-demand `Load Full Diff`.
 - **Commit & Amend:** Write commit messages directly in the footer (`⌘Enter`), toggle `Amend`, or open any file in Antigravity's native file tab (`Open File`).
 
@@ -20,22 +21,22 @@ Requires Node.js 22+ and Git. The repository ships prebuilt `dist/server.mjs` an
 ### Option 1: Clone into your Antigravity plugins directory
 
 ```bash
-git clone https://github.com/alexander-zuev/git-diff-tree.git ~/.gemini/config/plugins/git-diff-tree
+git clone https://github.com/alexander-zuev/git-panel.git ~/.gemini/config/plugins/git-panel
 ```
 
 ### Option 2: Install with the Antigravity CLI
 
 ```bash
-agy plugin install https://github.com/alexander-zuev/git-diff-tree
+agy plugin install https://github.com/alexander-zuev/git-panel
 ```
 
-Antigravity discovers plugins under `~/.gemini/config/plugins/` automatically. Open **Git Diff** from the left sidebar (full two-pane layout) or from the side pane **+** menu.
+Antigravity discovers plugins under `~/.gemini/config/plugins/` automatically. Open **Git Panel** from the left sidebar (full two-pane layout), from the side pane **+ → Plugins → Git Panel** menu, or by typing `/git-panel` in any project conversation.
 
 ## Configuration
 
 By default, the repository switcher scans active MCP workspace roots plus existing `~/projects`, `~/code`, `~/dev`, `~/src`, and `~/workspace` directories (and expands all linked Git worktrees).
 
-To add extra scan directories, set `GIT_DIFF_TREE_SCAN_DIRS` (colon-separated paths) in `mcp_config.json`.
+To add extra scan directories, set `GIT_PANEL_SCAN_DIRS` (colon-separated paths) in `mcp_config.json`.
 
 ## Keyboard Shortcuts
 

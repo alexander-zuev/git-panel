@@ -681,7 +681,7 @@ export async function applyHunkPatch(
   direction: "stage" | "unstage",
 ): Promise<void> {
   const root = await resolveRepoRoot(repoPath);
-  const dir = await mkdtemp(join(tmpdir(), "git-diff-tree-patch-"));
+  const dir = await mkdtemp(join(tmpdir(), "git-panel-patch-"));
   const patchFile = join(dir, "hunk.patch");
   try {
     await writeFile(patchFile, patch, "utf8");
