@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -154,20 +154,6 @@ async function main(): Promise<void> {
           readWorkspaceRoots(server),
         ]);
 
-        const extraCandidates: string[] = [];
-        if (args.repoPath) {
-          extraCandidates.push(args.repoPath);
-        } else if (prefs.activeRepo) {
-          extraCandidates.push(prefs.activeRepo);
-        }
-
-        const repos = await discoverRepos({
-          extraCandidates,
-          workspaceRoots,
-          extraScanDirs: config.scanDirs,
-          recentRepos: prefs.recentRepos,
-        });
-
         let activeRepo: string | null = null;
         if (args.repoPath) {
           activeRepo = await resolveRepoRoot(args.repoPath);
@@ -188,9 +174,6 @@ async function main(): Promise<void> {
             // Persisted repo no longer exists.
           }
         }
-        if (!activeRepo) {
-          activeRepo = repos[0]?.path ?? null;
-        }
 
         const nextRecent: Record<string, number> = { ...prefs.recentRepos };
         if (activeRepo) {
@@ -203,21 +186,18 @@ async function main(): Promise<void> {
           recentRepos: nextRecent,
         });
 
-        const status = activeRepo
-          ? await getRepoStatus(activeRepo, effectiveScope, effectivePrefs.baseBranch)
-          : null;
+        const summary = activeRepo
+          ? `Opened Git Panel for ${basename(activeRepo)}.`
+          : "Opened Git Panel.";
 
-        const summary = status
-          ? `Opened Git Panel for ${status.repoName} (${status.branch.head}): ${status.totalFiles} changed files (+${status.totalAdded} -${status.totalRemoved}).`
-          : "Opened Git Panel. Pick a repository or worktree from the switcher.";
-
+        // Return fast so the host mounts the UI immediately; the app hydrates repos and status asynchronously.
         return {
           content: [{ type: "text", text: summary }],
           structuredContent: {
-            repos,
+            repos: [],
             activeRepo,
             prefs: effectivePrefs,
-            status,
+            status: null,
           },
         };
       } catch (err) {

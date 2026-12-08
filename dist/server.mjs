@@ -7258,7 +7258,7 @@ var require_dist = __commonJS({
 // src/server/mcp-server.ts
 import { readFile as readFile3 } from "node:fs/promises";
 import { homedir as homedir2 } from "node:os";
-import { dirname as dirname2, join as join3 } from "node:path";
+import { basename as basename2, dirname as dirname2, join as join3 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // node_modules/.pnpm/zod@4.6.7/node_modules/zod/v3/helpers/util.js
@@ -38337,18 +38337,6 @@ async function main() {
           prefsStore.load(),
           readWorkspaceRoots(server)
         ]);
-        const extraCandidates = [];
-        if (args.repoPath) {
-          extraCandidates.push(args.repoPath);
-        } else if (prefs.activeRepo) {
-          extraCandidates.push(prefs.activeRepo);
-        }
-        const repos = await discoverRepos({
-          extraCandidates,
-          workspaceRoots,
-          extraScanDirs: config2.scanDirs,
-          recentRepos: prefs.recentRepos
-        });
         let activeRepo = null;
         if (args.repoPath) {
           activeRepo = await resolveRepoRoot(args.repoPath);
@@ -38367,9 +38355,6 @@ async function main() {
           } catch {
           }
         }
-        if (!activeRepo) {
-          activeRepo = repos[0]?.path ?? null;
-        }
         const nextRecent = { ...prefs.recentRepos };
         if (activeRepo) {
           nextRecent[activeRepo] = Date.now();
@@ -38380,15 +38365,14 @@ async function main() {
           activeRepo,
           recentRepos: nextRecent
         });
-        const status = activeRepo ? await getRepoStatus(activeRepo, effectiveScope, effectivePrefs.baseBranch) : null;
-        const summary = status ? `Opened Git Panel for ${status.repoName} (${status.branch.head}): ${status.totalFiles} changed files (+${status.totalAdded} -${status.totalRemoved}).` : "Opened Git Panel. Pick a repository or worktree from the switcher.";
+        const summary = activeRepo ? `Opened Git Panel for ${basename2(activeRepo)}.` : "Opened Git Panel.";
         return {
           content: [{ type: "text", text: summary }],
           structuredContent: {
-            repos,
+            repos: [],
             activeRepo,
             prefs: effectivePrefs,
-            status
+            status: null
           }
         };
       } catch (err) {

@@ -23,6 +23,11 @@ import {
   type ViewMode,
 } from "../domain/git-types.ts";
 import { renderDiffPane, type DiffTab } from "./diff-renderer.ts";
+import {
+  pickRandomLoadingEntry,
+  renderLoadingScreen,
+  type LoadingEntry,
+} from "./loading-screen.ts";
 import { renderChangesPane } from "./tree-renderer.ts";
 
 type BootstrapPayload = {
@@ -69,6 +74,8 @@ type ClientState = {
   splitNarrow: boolean;
   sidebarWidthPx: number;
   busy: boolean;
+  hydratingRepos: boolean;
+  loadingEntry: LoadingEntry;
   loadingDiffs: boolean;
   loadingFullKey: string | null;
   confirmRestoreAll: boolean;
@@ -116,6 +123,8 @@ const state: ClientState = {
   splitNarrow: false,
   sidebarWidthPx: 340,
   busy: false,
+  hydratingRepos: true,
+  loadingEntry: pickRandomLoadingEntry(),
   loadingDiffs: false,
   loadingFullKey: null,
   confirmRestoreAll: false,
@@ -133,6 +142,12 @@ let shellEl: HTMLElement | null = null;
 let diffScrollEl: HTMLElement | null = null;
 let scrollObserver: IntersectionObserver | null = null;
 let suppressScrollSyncUntil = 0;
+let refreshSeq = 0;
+
+function basenameOf(path: string): string {
+  const parts = path.replace(/[\\/]+$/, "").split(/[\\/]/);
+  return parts[parts.length - 1] || path;
+}
 
 function extractStructured<T>(result: {
   readonly structuredContent?: unknown;
@@ -468,13 +483,99 @@ async function loadDiffsOnly(repoPath: string): Promise<void> {
   }
 }
 
+async function hydrateRepos(extraPath: string | null): Promise<void> {
+  state.hydratingRepos = true;
+  try {
+    const res = await callTool<{ readonly repos: ReadonlyArray<RepoDescriptor> }>("app_list_repos", {
+      ...(extraPath ? { extraPath } : {}),
+    });
+    const activeStatus = state.status;
+    let merged = res.repos;
+    if (activeStatus) {
+      const hasActive = merged.some((r) => r.path === activeStatus.repoPath);
+      if (hasActive) {
+        merged = merged.map((r) =>
+          r.path === activeStatus.repoPath
+            ? {
+                ...r,
+                branch: activeStatus.branch.head,
+                changedCount: activeStatus.totalFiles,
+                active: r.isWorkspaceRoot || activeStatus.totalFiles > 0,
+              }
+            : r,
+        );
+      } else {
+        const now = Date.now();
+        merged = [
+          {
+            path: activeStatus.repoPath,
+            name: activeStatus.repoName,
+            projectName: activeStatus.repoName,
+            branch: activeStatus.branch.head,
+            isWorktree: false,
+            isWorkspaceRoot: false,
+            active: activeStatus.totalFiles > 0,
+            changedCount: activeStatus.totalFiles,
+            stagedCount: activeStatus.hasStaged ? 1 : 0,
+            lastModifiedMs: now,
+            lastActivityMs: now,
+          },
+          ...merged,
+        ];
+      }
+    }
+
+    state.repos = merged;
+    state.hydratingRepos = false;
+
+    if (!state.activeRepo && merged.length > 0) {
+      const first = merged[0];
+      if (first) {
+        state.activeRepo = first.path;
+        void persistPrefs();
+        void refreshRepo(first.path);
+        return;
+      }
+    }
+
+    const existingBar = shellEl?.querySelector(".repo-bar");
+    const popoverOpen = Boolean(
+      document.getElementById("repo-switcher-popover")?.matches(":popover-open"),
+    );
+    if (state.status && existingBar && !popoverOpen) {
+      existingBar.replaceWith(renderRepoSwitcherBar());
+    } else {
+      render();
+    }
+  } catch {
+    state.hydratingRepos = false;
+    if (!state.status) {
+      render();
+    }
+  }
+}
+
 async function refreshRepo(repoPath?: string, silent = false): Promise<void> {
   const target = repoPath ?? state.activeRepo;
   if (!target) {
     return;
   }
-  const switchingRepo = repoPath !== undefined && repoPath !== state.activeRepo;
+  const seq = ++refreshSeq;
+  const switchingRepo =
+    (repoPath !== undefined && repoPath !== state.activeRepo) ||
+    (state.status !== null && state.status.repoPath !== target);
   if (!silent) {
+    if (switchingRepo) {
+      state.loadingEntry = pickRandomLoadingEntry(state.loadingEntry);
+      state.status = null;
+      state.diffs = [];
+      state.pinnedFileTabs = [];
+      state.activeDiffTabId = state.scope === "branch" ? "branch" : "uncommitted";
+      state.folderRenderLimits.clear();
+      state.amendMode = false;
+      state.commitMessage = "";
+      state.lastFingerprint = null;
+    }
     state.busy = true;
     state.loadingDiffs = true;
     state.errorMessage = null;
@@ -490,18 +591,12 @@ async function refreshRepo(repoPath?: string, silent = false): Promise<void> {
       scope: state.scope,
       baseBranch: state.baseBranch,
     });
+    if (seq !== refreshSeq) {
+      return;
+    }
     state.status = status;
     state.activeRepo = status.repoPath;
     state.baseBranch = status.baseBranch;
-
-    if (switchingRepo) {
-      state.pinnedFileTabs = [];
-      state.activeDiffTabId = state.scope === "branch" ? "branch" : "uncommitted";
-      state.folderRenderLimits.clear();
-      state.amendMode = false;
-      state.commitMessage = "";
-      state.lastFingerprint = null;
-    }
 
     if (!state.repos.some((r) => r.path === status.repoPath)) {
       const now = Date.now();
@@ -547,6 +642,9 @@ async function refreshRepo(repoPath?: string, silent = false): Promise<void> {
       maxLinesPerFile: 400,
       maxFiles: 50,
     });
+    if (seq !== refreshSeq) {
+      return;
+    }
     state.diffs = diffRes.diffs;
     state.totalDiffFiles = diffRes.totalDiffFiles;
     state.omittedFiles = diffRes.omittedFiles;
@@ -555,16 +653,22 @@ async function refreshRepo(repoPath?: string, silent = false): Promise<void> {
       const fp = await callTool<{ readonly fingerprint: string }>("app_get_fingerprint", {
         repoPath: status.repoPath,
       });
-      state.lastFingerprint = fp.fingerprint;
+      if (seq === refreshSeq) {
+        state.lastFingerprint = fp.fingerprint;
+      }
     } catch {
       // Ignore fingerprint failure.
     }
   } catch (err) {
-    state.errorMessage = err instanceof Error ? err.message : String(err);
+    if (seq === refreshSeq) {
+      state.errorMessage = err instanceof Error ? err.message : String(err);
+    }
   } finally {
-    state.busy = false;
-    state.loadingDiffs = false;
-    render();
+    if (seq === refreshSeq) {
+      state.busy = false;
+      state.loadingDiffs = false;
+      render();
+    }
   }
 }
 
@@ -930,7 +1034,9 @@ function renderRepoSwitcherBar(): HTMLElement {
     } else if (grouped.ordered.length === 0) {
       const none = document.createElement("div");
       none.className = "section-empty";
-      none.textContent = "No matching projects or worktrees. Paste an absolute path or ~/path.";
+      none.textContent = state.hydratingRepos
+        ? "Scanning repositories & worktrees…"
+        : "No matching projects or worktrees. Paste an absolute path or ~/path.";
       listWrap.appendChild(none);
     }
   };
@@ -1145,8 +1251,12 @@ function render(): void {
       ? activeEl.selectionStart
       : null;
 
+  const isLoadingRepo = !state.status && (state.busy || state.hydratingRepos);
+
   root.innerHTML = "";
-  root.appendChild(renderRepoSwitcherBar());
+  if (!isLoadingRepo || state.repos.length > 0) {
+    root.appendChild(renderRepoSwitcherBar());
+  }
 
   if (state.errorMessage) {
     const banner = document.createElement("div");
@@ -1166,12 +1276,20 @@ function render(): void {
   }
 
   if (!state.status) {
-    const empty = document.createElement("div");
-    empty.className = "empty-pane";
-    empty.textContent = state.busy
-      ? "Loading repository…"
-      : "Pick a repository or worktree above.";
-    root.appendChild(empty);
+    if (isLoadingRepo) {
+      const sublabel =
+        state.loadingEntry.kind === "quote"
+          ? state.activeRepo
+            ? `Loading ${basenameOf(state.activeRepo)}…`
+            : "Loading Git Panel…"
+          : undefined;
+      root.appendChild(renderLoadingScreen(state.loadingEntry, sublabel));
+    } else {
+      const empty = document.createElement("div");
+      empty.className = "empty-pane";
+      empty.textContent = "Pick a repository or worktree above.";
+      root.appendChild(empty);
+    }
     return;
   }
 
@@ -1655,15 +1773,24 @@ app.ontoolresult = (result) => {
     applyPrefs(payload.prefs);
     state.activeRepo = payload.activeRepo;
     state.status = payload.status;
-    render();
+    if (payload.repos.length === 0) {
+      state.hydratingRepos = true;
+      void hydrateRepos(payload.activeRepo);
+    } else {
+      state.hydratingRepos = false;
+    }
     if (payload.activeRepo) {
       if (payload.status) {
+        render();
         void loadDiffsOnly(payload.activeRepo);
       } else {
         void refreshRepo(payload.activeRepo);
       }
+    } else {
+      render();
     }
   } catch (err) {
+    state.hydratingRepos = false;
     state.errorMessage = err instanceof Error ? err.message : String(err);
     render();
   }
@@ -1691,4 +1818,5 @@ async function boot(): Promise<void> {
   state.canUpdateContext = Boolean(caps?.updateModelContext);
 }
 
+render();
 void boot();

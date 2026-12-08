@@ -10,7 +10,21 @@
   <body>
     <div class="viewport">
       <div id="app" class="shell" data-narrow-tab="changes" data-split-narrow="false">
-        <div class="loading-state" id="boot-loading">Connecting to Git Panel…</div>
+        <div class="loading-screen" id="boot-loading" role="status" aria-live="polite">
+          <div class="loading-emblem">
+            <svg viewBox="0 0 100 100" fill="none" aria-hidden="true">
+              <g transform="translate(50 50)" stroke="currentColor" stroke-width="5.4" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M -14.91 -25.82 A 16 16 0 1 1 13.86 -12 L 3.46 6"/>
+                <path d="M -14.91 -25.82 A 16 16 0 1 1 13.86 -12 L 3.46 6" transform="rotate(60)"/>
+                <path d="M -14.91 -25.82 A 16 16 0 1 1 13.86 -12 L 3.46 6" transform="rotate(120)"/>
+                <path d="M -14.91 -25.82 A 16 16 0 1 1 13.86 -12 L 3.46 6" transform="rotate(180)"/>
+                <path d="M -14.91 -25.82 A 16 16 0 1 1 13.86 -12 L 3.46 6" transform="rotate(240)"/>
+                <path d="M -14.91 -25.82 A 16 16 0 1 1 13.86 -12 L 3.46 6" transform="rotate(300)"/>
+              </g>
+            </svg>
+          </div>
+          <div class="loading-sublabel">Loading Git Panel…</div>
+        </div>
       </div>
     </div>
     <script type="module">/* __INLINE_JS__ */</script>

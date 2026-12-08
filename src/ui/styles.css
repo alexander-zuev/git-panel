@@ -129,6 +129,83 @@ button,
   text-align: center;
 }
 
+.loading-screen {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 20px;
+  padding-inline: 24px;
+  padding-block: 32px;
+  text-align: center;
+}
+
+.loading-emblem {
+  inline-size: 46px;
+  block-size: 46px;
+  color: var(--text-primary);
+  opacity: 0.9;
+}
+
+.loading-emblem svg {
+  display: block;
+  inline-size: 100%;
+  block-size: 100%;
+}
+
+@keyframes rosette-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .loading-emblem svg {
+    animation: rosette-spin 18s linear infinite;
+  }
+}
+
+.loading-quote-block {
+  margin: 0;
+  max-inline-size: 44ch;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.loading-quote {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.5;
+  color: var(--text-primary);
+  text-wrap: balance;
+}
+
+.loading-attribution {
+  font-size: 12px;
+  color: var(--text-muted);
+  letter-spacing: 0.01em;
+}
+
+.loading-status-line {
+  margin: 0;
+  max-inline-size: 44ch;
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.5;
+  color: var(--text-primary);
+  text-wrap: balance;
+}
+
+.loading-sublabel {
+  font-size: 11px;
+  color: var(--text-muted);
+  letter-spacing: 0.02em;
+}
+
 /* Top Repository & Worktree Bar */
 .repo-bar {
   flex: none;
