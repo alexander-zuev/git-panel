@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { z } from "zod";
@@ -15,6 +16,7 @@ const UiPrefsSchema = z.object({
   collapsedSections: z.array(z.string()).catch([]),
   collapsedDirs: z.array(z.string()).catch([]),
   recentRepos: z.record(z.string(), z.number()).catch({}),
+  commitDrafts: z.record(z.string(), z.string()).catch({}),
 });
 
 export type PrefsStore = {
@@ -24,6 +26,7 @@ export type PrefsStore = {
 
 export function createPrefsStore(dataDir: string): PrefsStore {
   const filePath = join(dataDir, "prefs.json");
+  let writeQueue: Promise<unknown> = Promise.resolve();
 
   async function load(): Promise<UiPrefs> {
     try {
@@ -36,7 +39,7 @@ export function createPrefsStore(dataDir: string): PrefsStore {
     }
   }
 
-  async function save(patch: Partial<UiPrefs>): Promise<UiPrefs> {
+  async function writePatch(patch: Partial<UiPrefs>): Promise<UiPrefs> {
     const current = await load();
     const merged: UiPrefs = {
       view: patch.view ?? current.view,
@@ -48,14 +51,24 @@ export function createPrefsStore(dataDir: string): PrefsStore {
       collapsedSections: patch.collapsedSections ?? current.collapsedSections,
       collapsedDirs: patch.collapsedDirs ?? current.collapsedDirs,
       recentRepos: patch.recentRepos ?? current.recentRepos,
+      commitDrafts: patch.commitDrafts ?? current.commitDrafts,
     };
 
     const validated = UiPrefsSchema.parse(merged);
     await mkdir(dirname(filePath), { recursive: true });
-    const tempPath = `${filePath}.tmp-${process.pid}`;
+    const tempPath = `${filePath}.tmp-${process.pid}-${randomUUID()}`;
     await writeFile(tempPath, `${JSON.stringify(validated, null, 2)}\n`, "utf8");
     await rename(tempPath, filePath);
     return validated;
+  }
+
+  function save(patch: Partial<UiPrefs>): Promise<UiPrefs> {
+    const next = writeQueue.then(
+      () => writePatch(patch),
+      () => writePatch(patch),
+    );
+    writeQueue = next;
+    return next;
   }
 
   return { load, save };

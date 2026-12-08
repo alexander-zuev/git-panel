@@ -174,6 +174,7 @@ export type UiPrefs = {
   readonly collapsedSections: ReadonlyArray<string>;
   readonly collapsedDirs: ReadonlyArray<string>;
   readonly recentRepos: Readonly<Record<string, number>>;
+  readonly commitDrafts: Readonly<Record<string, string>>;
 };
 
 export type RepoStatusPayload = {
@@ -210,6 +211,7 @@ export const DEFAULT_PREFS: UiPrefs = {
   collapsedSections: [],
   collapsedDirs: [],
   recentRepos: {},
+  commitDrafts: {},
 };
 
 export function casesHandled(value: never): never {

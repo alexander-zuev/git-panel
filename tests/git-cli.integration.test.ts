@@ -9,6 +9,7 @@ import {
   applyHunkPatch,
   commitChanges,
   getProjectDiffs,
+  getRepoFingerprint,
   getRepoStatus,
   restorePaths,
   stagePaths,
@@ -138,12 +139,65 @@ describe("git-cli integration (real temporary repos)", () => {
       await commitChanges(dir, "feat: add new file (amended)", { amend: true });
       status = await getRepoStatus(dir, "uncommitted");
       assert.equal(status.lastCommitSubject, "feat: add new file (amended)");
+
+      // 8. Fingerprint detects subsequent edits to an already-dirty file,
+      //    diff.noprefix/mnemonicPrefix configs do not break diffs,
+      //    discard hunk reverses only the chosen hunk, and restorePaths tolerates staged deletions.
+      await git(dir, ["config", "diff.noprefix", "true"]);
+      await git(dir, ["config", "diff.mnemonicPrefix", "true"]);
+
+      await writeFile(
+        join(dir, pricingFile),
+        "export const a = 200;\nexport const b = 2;\nexport const c = 3;\nexport const d = 4;\nexport const e = 5;\nexport const f = 6;\nexport const g = 7;\nexport const h = 8;\nexport const i = 9;\nexport const j = 10;\nexport const k = 2200;\n",
+        "utf8",
+      );
+      const fp1 = await getRepoFingerprint(dir);
+
+      await writeFile(
+        join(dir, pricingFile),
+        "export const a = 201;\nexport const b = 2;\nexport const c = 3;\nexport const d = 4;\nexport const e = 5;\nexport const f = 6;\nexport const g = 7;\nexport const h = 8;\nexport const i = 9;\nexport const j = 10;\nexport const k = 2200;\n// extra line\n",
+        "utf8",
+      );
+      const fp2 = await getRepoFingerprint(dir);
+      assert.notEqual(fp1, fp2, "fingerprint must change when an already-dirty file is edited");
+
+      const noprefixDiffs = await getProjectDiffs(dir, {
+        scope: "uncommitted",
+        baseBranch: null,
+        maxLinesPerFile: 400,
+      });
+      const calcAfter = noprefixDiffs.diffs.find((d) => d.path === pricingFile);
+      assert.ok(calcAfter);
+      assert.equal(calcAfter.hunks.length, 2);
+
+      // Discard only the first hunk; second hunk must remain.
+      const discardTarget = calcAfter.hunks[0];
+      assert.ok(discardTarget);
+      await applyHunkPatch(dir, discardTarget.patch, "discard");
+      const afterDiscard = await getProjectDiffs(dir, {
+        scope: "uncommitted",
+        baseBranch: null,
+        maxLinesPerFile: 400,
+      });
+      const calcRemaining = afterDiscard.diffs.find((d) => d.path === pricingFile);
+      assert.ok(calcRemaining);
+      assert.equal(calcRemaining.hunks.length, 1);
+
+      // Staged deletion + restore all tracked edits must not throw.
+      await git(dir, ["rm", "apps/web/src/pricing/new-file.ts"]);
+      await restorePaths(dir, [], { includeUntracked: false });
+      status = await getRepoStatus(dir, "uncommitted");
+      assert.equal(
+        status.entries.some((e) => e.tracked && e.unstagedKind !== null),
+        false,
+      );
+      assert.equal(status.hasStaged, true);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
   });
 
-  it("persists and reloads UI preferences atomically", async () => {
+  it("persists and reloads UI preferences atomically under concurrent saves", async () => {
     const dir = await mkdtemp(join(tmpdir(), "git-diff-tree-prefs-"));
     try {
       const store = createPrefsStore(dir);
@@ -151,16 +205,17 @@ describe("git-cli integration (real temporary repos)", () => {
       assert.equal(initial.view, "tree");
       assert.equal(initial.groupBy, "staged-unstaged");
 
-      const updated = await store.save({
-        view: "list",
-        diffStyle: "split",
-        collapsedSections: ["staged"],
-      });
-      assert.equal(updated.view, "list");
-      assert.equal(updated.diffStyle, "split");
+      await Promise.all([
+        store.save({ view: "list" }),
+        store.save({ diffStyle: "split" }),
+        store.save({ collapsedSections: ["staged"], commitDrafts: { "/repo/a": "wip: fix" } }),
+      ]);
 
       const reloaded = await store.load();
+      assert.equal(reloaded.view, "list");
+      assert.equal(reloaded.diffStyle, "split");
       assert.deepEqual(reloaded.collapsedSections, ["staged"]);
+      assert.deepEqual(reloaded.commitDrafts, { "/repo/a": "wip: fix" });
       assert.equal(reloaded.groupBy, "staged-unstaged");
     } finally {
       await rm(dir, { recursive: true, force: true });

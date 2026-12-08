@@ -115,6 +115,27 @@ button,
   overflow: clip;
 }
 
+.repo-bar-slot,
+.banner-slot,
+.narrow-tabs-slot,
+.overlay-slot,
+.panel-header-slot,
+.commit-footer-slot {
+  display: contents;
+}
+
+.loading-slot {
+  flex: 1;
+  min-block-size: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.loading-slot[hidden],
+.workspace[hidden] {
+  display: none;
+}
+
 .loading-state,
 .empty-pane {
   display: flex;
@@ -966,6 +987,10 @@ button,
   margin-block-start: 4px;
 }
 
+.section-body[data-collapsed="true"] {
+  display: none;
+}
+
 .section-header {
   display: flex;
   align-items: center;
@@ -1020,6 +1045,11 @@ button,
 
 .tree-row[data-active="true"] {
   background: var(--bg-active);
+}
+
+.tree-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 .tree-guides {
@@ -1544,6 +1574,13 @@ button,
   white-space: nowrap;
   overflow: clip;
   text-overflow: ellipsis;
+}
+
+.hunk-actions {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .diff-table-wrap {

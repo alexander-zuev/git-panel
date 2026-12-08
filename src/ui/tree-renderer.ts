@@ -56,6 +56,20 @@ export type TreeCallbacks = {
 };
 
 const DEFAULT_FOLDER_CHILDREN_LIMIT = 100;
+const DEFAULT_ROOT_CHILDREN_LIMIT = 200;
+
+export function canCommitChanges(
+  status: RepoStatusPayload,
+  commitMessage: string,
+  amendMode: boolean,
+  busy: boolean,
+): boolean {
+  return (
+    !busy &&
+    (status.hasStaged || status.hasTrackedChanges || amendMode) &&
+    (commitMessage.trim().length > 0 || amendMode)
+  );
+}
 
 const SVG_CHEVRON = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 6 8 9.5 11.5 6"/></svg>`;
 const SVG_FOLDER_CLOSED = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z"/></svg>`;
@@ -153,12 +167,12 @@ function renderTreeNodes(
   nodes: ReadonlyArray<TreeNode>,
   state: TreeRenderState,
   callbacks: TreeCallbacks,
-  parentId?: string,
+  listKey: string,
+  isRootList = false,
 ): void {
   const isUncommitted = state.scope === "uncommitted";
-  const limit = parentId
-    ? (state.folderRenderLimits.get(parentId) ?? DEFAULT_FOLDER_CHILDREN_LIMIT)
-    : DEFAULT_FOLDER_CHILDREN_LIMIT * 2;
+  const defaultLimit = isRootList ? DEFAULT_ROOT_CHILDREN_LIMIT : DEFAULT_FOLDER_CHILDREN_LIMIT;
+  const limit = state.folderRenderLimits.get(listKey) ?? defaultLimit;
   const visibleSlice = nodes.slice(0, limit);
 
   for (const node of visibleSlice) {
@@ -170,9 +184,9 @@ function renderTreeNodes(
   }
 
   const remaining = nodes.length - visibleSlice.length;
-  if (remaining > 0 && parentId) {
+  if (remaining > 0) {
     const moreWrap = createEl("div", "tree-more-row");
-    const depth = (visibleSlice[0]?.depth ?? 1);
+    const depth = visibleSlice[0]?.depth ?? (isRootList ? 0 : 1);
     moreWrap.style.setProperty("--indent-level", String(Math.min(depth, 5)));
     const moreBtn = createEl(
       "button",
@@ -180,7 +194,7 @@ function renderTreeNodes(
       `Show more (${remaining.toLocaleString()} remaining)…`,
     );
     moreBtn.type = "button";
-    moreBtn.addEventListener("click", () => callbacks.onExpandFolderLimit(parentId));
+    moreBtn.addEventListener("click", () => callbacks.onExpandFolderLimit(listKey));
     moreWrap.appendChild(moreBtn);
     container.appendChild(moreWrap);
   }
@@ -197,7 +211,9 @@ function renderFolderNode(
   const row = createEl("div", "tree-row");
   row.setAttribute("role", "treeitem");
   row.setAttribute("aria-expanded", String(!collapsed));
+  row.tabIndex = -1;
   row.dataset["nodeId"] = folder.id;
+  row.dataset["rowKind"] = "folder";
   row.style.setProperty("--indent-level", String(Math.min(folder.depth, 5)));
   row.title = `${folder.fullPath} (${folder.fileCount.toLocaleString()} files)`;
 
@@ -245,7 +261,7 @@ function renderFolderNode(
   container.appendChild(row);
 
   if (!collapsed) {
-    renderTreeNodes(container, folder.children, state, callbacks, folder.id);
+    renderTreeNodes(container, folder.children, state, callbacks, folder.id, false);
   }
 }
 
@@ -259,7 +275,9 @@ function renderFileNode(
 ): void {
   const row = createEl("div", "tree-row");
   row.setAttribute("role", "treeitem");
+  row.tabIndex = -1;
   row.dataset["fileKey"] = item.key;
+  row.dataset["rowKind"] = "file";
   row.dataset["active"] = String(state.activeKey === item.key);
   row.style.setProperty("--indent-level", String(Math.min(depth, 5)));
 
@@ -318,16 +336,106 @@ function renderFileNode(
  * Renders the Zed-style Changes sidebar (header, scope, view/group popover,
  * collapsible sections, compact directory tree, and branch + commit footer).
  */
-export function renderChangesPane(
+function attachTreeKeyboardNav(scroll: HTMLElement): void {
+  if (scroll.dataset["kbBound"] === "true") {
+    return;
+  }
+  scroll.dataset["kbBound"] = "true";
+
+  scroll.addEventListener("keydown", (ev) => {
+    const target = ev.target;
+    if (!(target instanceof HTMLElement)) {
+      return;
+    }
+    const row = target.closest<HTMLElement>(".tree-row");
+    if (!row) {
+      return;
+    }
+    const rows = [...scroll.querySelectorAll<HTMLElement>(".tree-row")];
+    const idx = rows.indexOf(row);
+    if (idx === -1) {
+      return;
+    }
+
+    const focusRow = (next: HTMLElement | undefined): void => {
+      if (!next) return;
+      row.tabIndex = -1;
+      next.tabIndex = 0;
+      next.focus();
+      next.scrollIntoView({ block: "nearest", behavior: "instant" });
+    };
+
+    if (ev.key === "ArrowDown") {
+      ev.preventDefault();
+      focusRow(rows[idx + 1]);
+    } else if (ev.key === "ArrowUp") {
+      ev.preventDefault();
+      focusRow(rows[idx - 1]);
+    } else if (ev.key === "Home") {
+      ev.preventDefault();
+      focusRow(rows[0]);
+    } else if (ev.key === "End") {
+      ev.preventDefault();
+      focusRow(rows[rows.length - 1]);
+    } else if (ev.key === "ArrowRight") {
+      if (row.dataset["rowKind"] === "folder") {
+        ev.preventDefault();
+        if (row.getAttribute("aria-expanded") === "false") {
+          row.click();
+        } else {
+          focusRow(rows[idx + 1]);
+        }
+      }
+    } else if (ev.key === "ArrowLeft") {
+      if (row.dataset["rowKind"] === "folder" && row.getAttribute("aria-expanded") === "true") {
+        ev.preventDefault();
+        row.click();
+      }
+    } else if (ev.key === "Enter") {
+      ev.preventDefault();
+      row.dispatchEvent(
+        new MouseEvent("click", {
+          bubbles: true,
+          cancelable: true,
+          metaKey: ev.metaKey,
+          ctrlKey: ev.ctrlKey,
+        }),
+      );
+    } else if (ev.key === " ") {
+      const cb = row.querySelector<HTMLInputElement>(".stage-checkbox");
+      if (cb && !cb.disabled) {
+        ev.preventDefault();
+        cb.click();
+      }
+    }
+  });
+}
+
+function assignRovingTabIndex(scroll: HTMLElement): void {
+  const rows = [...scroll.querySelectorAll<HTMLElement>(".tree-row")];
+  if (rows.length === 0) {
+    return;
+  }
+  const active = rows.find((r) => r.dataset["active"] === "true") ?? rows[0];
+  for (const r of rows) {
+    r.tabIndex = r === active ? 0 : -1;
+  }
+}
+
+export function renderChangesHeader(
   mount: HTMLElement,
   state: TreeRenderState,
   callbacks: TreeCallbacks,
 ): void {
+  const prevFocus = document.activeElement;
+  const wasFilterFocused =
+    prevFocus instanceof HTMLInputElement && prevFocus.classList.contains("filter-input");
+  const filterSelStart = wasFilterFocused ? prevFocus.selectionStart : null;
+
   mount.innerHTML = "";
   const { status } = state;
   const isUncommitted = state.scope === "uncommitted";
 
-  // 1. Header
   const header = createEl("div", "panel-header");
 
   const headerTop = createEl("div", "panel-header-top");
@@ -522,9 +630,33 @@ export function renderChangesPane(
 
   mount.appendChild(header);
 
-  // 2. Scrollable Tree
-  const scroll = createEl("div", "tree-scroll");
-  scroll.setAttribute("role", "tree");
+  if (wasFilterFocused) {
+    filterInput.focus();
+    if (filterSelStart !== null) {
+      filterInput.setSelectionRange(filterSelStart, filterSelStart);
+    }
+  }
+}
+
+export function renderChangesTree(
+  scroll: HTMLElement,
+  state: TreeRenderState,
+  callbacks: TreeCallbacks,
+): void {
+  const prevScrollTop = scroll.scrollTop;
+  const focusedEl = document.activeElement;
+  const focusedRow =
+    focusedEl instanceof HTMLElement && scroll.contains(focusedEl)
+      ? focusedEl.closest<HTMLElement>(".tree-row")
+      : null;
+  const focusedFileKey = focusedRow?.dataset["fileKey"] ?? null;
+  const focusedNodeId = focusedRow?.dataset["nodeId"] ?? null;
+
+  attachTreeKeyboardNav(scroll);
+  scroll.innerHTML = "";
+
+  const { status } = state;
+  const isUncommitted = state.scope === "uncommitted";
 
   if (status.totalFiles === 0 && state.groupBy !== "staged-unstaged") {
     const empty = createEl("div", "empty-pane");
@@ -541,6 +673,7 @@ export function renderChangesPane(
   } else {
     for (const section of state.sections) {
       const block = createEl("div", "section-block");
+      block.dataset["sectionId"] = section.id;
       const collapsed = state.collapsedSections.has(section.id);
 
       if (state.groupBy !== "none" || state.scope === "branch") {
@@ -582,21 +715,57 @@ export function renderChangesPane(
         block.appendChild(secHeader);
       }
 
+      const body = createEl("div", "section-body");
+      body.dataset["collapsed"] = String(collapsed);
       if (!collapsed) {
         if (section.nodes.length === 0) {
-          block.appendChild(createEl("div", "section-empty", section.emptyLabel));
+          body.appendChild(createEl("div", "section-empty", section.emptyLabel));
         } else {
-          renderTreeNodes(block, section.nodes, state, callbacks);
+          renderTreeNodes(body, section.nodes, state, callbacks, `section:${section.id}`, true);
         }
       }
-
+      block.appendChild(body);
       scroll.appendChild(block);
     }
   }
 
-  mount.appendChild(scroll);
+  assignRovingTabIndex(scroll);
+  scroll.scrollTop = prevScrollTop;
 
-  // 3. Zed Branch + Commit Footer
+  if (focusedFileKey) {
+    const next = scroll.querySelector<HTMLElement>(
+      `.tree-row[data-file-key="${CSS.escape(focusedFileKey)}"]`,
+    );
+    if (next) {
+      next.tabIndex = 0;
+      next.focus();
+    }
+  } else if (focusedNodeId) {
+    const next = scroll.querySelector<HTMLElement>(
+      `.tree-row[data-node-id="${CSS.escape(focusedNodeId)}"]`,
+    );
+    if (next) {
+      next.tabIndex = 0;
+      next.focus();
+    }
+  }
+}
+
+export function renderChangesFooter(
+  mount: HTMLElement,
+  state: TreeRenderState,
+  callbacks: TreeCallbacks,
+): void {
+  const prevFocus = document.activeElement;
+  const wasTextareaFocused =
+    prevFocus instanceof HTMLTextAreaElement && prevFocus.classList.contains("commit-textarea");
+  const selStart = wasTextareaFocused ? prevFocus.selectionStart : null;
+  const selEnd = wasTextareaFocused ? prevFocus.selectionEnd : null;
+
+  mount.innerHTML = "";
+  const { status } = state;
+  const isUncommitted = state.scope === "uncommitted";
+
   const footer = createEl("div", "commit-footer");
 
   const branchRow = createEl("div", "branch-row");
@@ -631,7 +800,9 @@ export function renderChangesPane(
     textarea.addEventListener("keydown", (ev) => {
       if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
         ev.preventDefault();
-        callbacks.onCommit(!status.hasStaged && status.hasTrackedChanges);
+        if (canCommitChanges(status, textarea.value, state.amendMode, state.busy)) {
+          callbacks.onCommit(!status.hasStaged && status.hasTrackedChanges);
+        }
       }
     });
     commitBox.appendChild(textarea);
@@ -658,11 +829,7 @@ export function renderChangesPane(
 
     const commitBtn = createEl("button", "btn btn-primary", commitLabel);
     commitBtn.type = "button";
-    const canCommit =
-      !state.busy &&
-      (status.hasStaged || status.hasTrackedChanges || state.amendMode) &&
-      (state.commitMessage.trim().length > 0 || state.amendMode);
-    commitBtn.disabled = !canCommit;
+    commitBtn.disabled = !canCommitChanges(status, state.commitMessage, state.amendMode, state.busy);
     commitBtn.addEventListener("click", () => callbacks.onCommit(useTrackedFallback));
     commitRow.appendChild(commitBtn);
 
@@ -678,7 +845,50 @@ export function renderChangesPane(
       amendBar.appendChild(cancelBtn);
       footer.appendChild(amendBar);
     }
+
+    mount.appendChild(footer);
+
+    if (wasTextareaFocused) {
+      textarea.focus();
+      if (selStart !== null && selEnd !== null) {
+        textarea.setSelectionRange(selStart, selEnd);
+      }
+    }
+    return;
   }
 
   mount.appendChild(footer);
+}
+
+/**
+ * Ensures the Changes sidebar's persistent 3-part layout (header, tree-scroll, footer)
+ * exists and updates all three regions cleanly.
+ */
+export function renderChangesPane(
+  mount: HTMLElement,
+  state: TreeRenderState,
+  callbacks: TreeCallbacks,
+): {
+  readonly headerSlot: HTMLElement;
+  readonly treeScroll: HTMLElement;
+  readonly footerSlot: HTMLElement;
+} {
+  let headerSlot = mount.querySelector<HTMLElement>(":scope > .panel-header-slot");
+  let treeScroll = mount.querySelector<HTMLElement>(":scope > .tree-scroll");
+  let footerSlot = mount.querySelector<HTMLElement>(":scope > .commit-footer-slot");
+
+  if (!headerSlot || !treeScroll || !footerSlot) {
+    mount.innerHTML = "";
+    headerSlot = createEl("div", "panel-header-slot");
+    treeScroll = createEl("div", "tree-scroll");
+    treeScroll.setAttribute("role", "tree");
+    footerSlot = createEl("div", "commit-footer-slot");
+    mount.append(headerSlot, treeScroll, footerSlot);
+  }
+
+  renderChangesHeader(headerSlot, state, callbacks);
+  renderChangesTree(treeScroll, state, callbacks);
+  renderChangesFooter(footerSlot, state, callbacks);
+
+  return { headerSlot, treeScroll, footerSlot };
 }

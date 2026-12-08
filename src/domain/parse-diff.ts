@@ -150,6 +150,12 @@ export function parseUnifiedDiff(raw: string, options: ParseDiffOptions): Readon
     let copyTo: string | null = null;
     let isNewFile = false;
     let isDeletedFile = false;
+    let newFileModeLine: string | null = null;
+    let deletedFileModeLine: string | null = null;
+    let renameFromLine: string | null = null;
+    let renameToLine: string | null = null;
+    let copyFromLine: string | null = null;
+    let copyToLine: string | null = null;
     let binary = false;
     let modeNote: string | null = null;
     let patchHeaderOld = oldPath ? `a/${oldPath}` : "/dev/null";
@@ -172,10 +178,12 @@ export function parseUnifiedDiff(raw: string, options: ParseDiffOptions): Readon
       if (activeHunk === null) {
         if (line.startsWith("new file mode ")) {
           isNewFile = true;
+          newFileModeLine = line;
           continue;
         }
         if (line.startsWith("deleted file mode ")) {
           isDeletedFile = true;
+          deletedFileModeLine = line;
           continue;
         }
         if (line.startsWith("old mode ")) {
@@ -188,18 +196,22 @@ export function parseUnifiedDiff(raw: string, options: ParseDiffOptions): Readon
         }
         if (line.startsWith("rename from ")) {
           renameFrom = unquoteGitPath(line.slice("rename from ".length));
+          renameFromLine = line;
           continue;
         }
         if (line.startsWith("rename to ")) {
           renameTo = unquoteGitPath(line.slice("rename to ".length));
+          renameToLine = line;
           continue;
         }
         if (line.startsWith("copy from ")) {
           copyFrom = unquoteGitPath(line.slice("copy from ".length));
+          copyFromLine = line;
           continue;
         }
         if (line.startsWith("copy to ")) {
           copyTo = unquoteGitPath(line.slice("copy to ".length));
+          copyToLine = line;
           continue;
         }
         if (line.startsWith("Binary files ") || line === "GIT binary patch") {
@@ -337,13 +349,25 @@ export function parseUnifiedDiff(raw: string, options: ParseDiffOptions): Readon
         }
       }
 
-      const patch = [
-        `--- ${patchHeaderOld}`,
-        `+++ ${patchHeaderNew}`,
-        rawHunk.header,
-        ...rawHunk.rawLines,
-        "",
-      ].join("\n");
+      const patchHeaderLines: string[] = [];
+      if (headerLine.startsWith("diff --git ")) {
+        patchHeaderLines.push(headerLine);
+      }
+      if (newFileModeLine) {
+        patchHeaderLines.push(newFileModeLine);
+      }
+      if (deletedFileModeLine) {
+        patchHeaderLines.push(deletedFileModeLine);
+      }
+      if (renameFromLine && renameToLine) {
+        patchHeaderLines.push(renameFromLine, renameToLine);
+      }
+      if (copyFromLine && copyToLine) {
+        patchHeaderLines.push(copyFromLine, copyToLine);
+      }
+      patchHeaderLines.push(`--- ${patchHeaderOld}`, `+++ ${patchHeaderNew}`);
+
+      const patch = [...patchHeaderLines, rawHunk.header, ...rawHunk.rawLines, ""].join("\n");
 
       hunks.push({
         id: `${options.section}:${filePath}:h${hIdx}`,

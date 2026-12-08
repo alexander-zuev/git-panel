@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { parseWorktreeListPorcelain } from "../src/domain/parse-worktree.ts";
-import { computeInlineWordDiff } from "../src/domain/word-diff.ts";
+import { computeInlineWordDiff, pairChangedLines } from "../src/domain/word-diff.ts";
+import { enrichHunkLines } from "../src/ui/diff-renderer.ts";
 
-describe("computeInlineWordDiff", () => {
+describe("computeInlineWordDiff and pairChangedLines", () => {
   it("highlights only changed identifiers inside modified lines like Zed", () => {
     const pair = computeInlineWordDiff(
       "  AdminCustomerPrice,",
@@ -19,6 +20,29 @@ describe("computeInlineWordDiff", () => {
       { text: "AdminDestinationPrefixPrice", changed: true },
       { text: ",", changed: false },
     ]);
+  });
+
+  it("pairs modified lines by similarity instead of index when unrelated lines are inserted above", () => {
+    const dels = ["export const prices: AdminCustomerPrice[] = ["];
+    const adds = [
+      "const destinationPrefix = (value: string) => DestinationPrefixSchema.parse(value);",
+      "",
+      "export const prices: AdminDestinationPrefixPrice[] = [",
+    ];
+    const matches = pairChangedLines(dels, adds);
+    assert.deepEqual(matches, [{ delIndex: 0, addIndex: 2 }]);
+  });
+
+  it("does not let \\ No newline meta lines break del/add pairing in enrichHunkLines", () => {
+    const enriched = enrichHunkLines([
+      { kind: "del", oldLine: 1, newLine: null, text: "const value = oldName;" },
+      { kind: "meta", oldLine: null, newLine: null, text: "\\ No newline at end of file" },
+      { kind: "add", oldLine: null, newLine: 1, text: "const value = newName;" },
+    ]);
+    const delEntry = enriched.unified.find((e) => e.line.kind === "del");
+    const addEntry = enriched.unified.find((e) => e.line.kind === "add");
+    assert.ok(delEntry?.segments?.some((s) => s.changed && s.text === "oldName"));
+    assert.ok(addEntry?.segments?.some((s) => s.changed && s.text === "newName"));
   });
 });
 

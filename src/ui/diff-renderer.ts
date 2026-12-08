@@ -1,5 +1,9 @@
 import type { DiffHunk, DiffLine, DiffScope, DiffStyle, FileDiff } from "../domain/git-types.ts";
-import { computeInlineWordDiff, type InlineSegment } from "../domain/word-diff.ts";
+import {
+  computeInlineWordDiff,
+  pairChangedLines,
+  type InlineSegment,
+} from "../domain/word-diff.ts";
 
 export type DiffTab =
   | { readonly kind: "uncommitted"; readonly id: "uncommitted"; readonly label: "Uncommitted Changes" }
@@ -26,6 +30,7 @@ export type DiffRenderState = {
   readonly diffStyle: DiffStyle;
   readonly collapsedDiffKeys: ReadonlySet<string>;
   readonly confirmRestoreKey: string | null;
+  readonly confirmDiscardHunkId: string | null;
   readonly loadingFullKey: string | null;
   readonly focusedHunkId: string | null;
   readonly hasStaged: boolean;
@@ -47,6 +52,8 @@ export type DiffCallbacks = {
   readonly onStageFile: (path: string) => void;
   readonly onUnstageFile: (path: string) => void;
   readonly onStageHunk: (patch: string, direction: "stage" | "unstage") => void;
+  readonly onRequestDiscardHunk: (hunkId: string | null) => void;
+  readonly onConfirmDiscardHunk: (patch: string) => void;
   readonly onRequestRestoreFile: (key: string | null) => void;
   readonly onConfirmRestoreFile: (path: string, untracked: boolean) => void;
   readonly onLoadFullDiff: (diff: FileDiff) => void;
@@ -84,14 +91,28 @@ type SplitPair = {
   readonly right: EnrichedLine | null;
 };
 
-/**
- * Pairs adjacent deletion and addition blocks to compute word-level highlights
- * (matching Zed's intra-line token highlights in both Unified and Split views).
- */
-function enrichHunkLines(lines: ReadonlyArray<DiffLine>): {
+type EnrichedHunk = {
   readonly unified: ReadonlyArray<EnrichedLine>;
   readonly split: ReadonlyArray<SplitPair>;
-} {
+};
+
+const enrichedHunkCache = new WeakMap<DiffHunk, EnrichedHunk>();
+
+function getEnrichedHunk(hunk: DiffHunk): EnrichedHunk {
+  const cached = enrichedHunkCache.get(hunk);
+  if (cached) {
+    return cached;
+  }
+  const computed = enrichHunkLines(hunk.lines);
+  enrichedHunkCache.set(hunk, computed);
+  return computed;
+}
+
+/**
+ * Pairs adjacent deletion and addition blocks using similarity-based monotonic
+ * alignment (never pairing unrelated lines by index or splitting on `\ No newline`).
+ */
+export function enrichHunkLines(lines: ReadonlyArray<DiffLine>): EnrichedHunk {
   const unified: EnrichedLine[] = [];
   const split: SplitPair[] = [];
   let i = 0;
@@ -113,6 +134,7 @@ function enrichHunkLines(lines: ReadonlyArray<DiffLine>): {
 
     if (line.kind === "del") {
       const dels: DiffLine[] = [];
+      const delMetas: DiffLine[] = [];
       while (i < lines.length && lines[i]?.kind === "del") {
         const cur = lines[i];
         if (cur) {
@@ -120,7 +142,16 @@ function enrichHunkLines(lines: ReadonlyArray<DiffLine>): {
         }
         i += 1;
       }
+      // Keep `\ No newline at end of file` attached to the deletion side so it does not split del/add pairing.
+      while (i < lines.length && lines[i]?.kind === "meta") {
+        const cur = lines[i];
+        if (cur) {
+          delMetas.push(cur);
+        }
+        i += 1;
+      }
       const adds: DiffLine[] = [];
+      const addMetas: DiffLine[] = [];
       while (i < lines.length && lines[i]?.kind === "add") {
         const cur = lines[i];
         if (cur) {
@@ -128,45 +159,96 @@ function enrichHunkLines(lines: ReadonlyArray<DiffLine>): {
         }
         i += 1;
       }
-
-      const pairCount = Math.min(dels.length, adds.length);
-      const delEnriched: EnrichedLine[] = [];
-      const addEnriched: EnrichedLine[] = [];
-
-      for (let j = 0; j < dels.length; j += 1) {
-        const dLine = dels[j];
-        if (!dLine) continue;
-        if (j < pairCount) {
-          const aLine = adds[j];
-          if (aLine) {
-            const pair = computeInlineWordDiff(dLine.text, aLine.text);
-            delEnriched.push({ line: dLine, segments: pair.delSegments });
-            addEnriched.push({ line: aLine, segments: pair.addSegments });
-            continue;
-          }
+      while (i < lines.length && lines[i]?.kind === "meta") {
+        const cur = lines[i];
+        if (cur) {
+          addMetas.push(cur);
         }
-        delEnriched.push({ line: dLine, segments: null });
+        i += 1;
       }
 
-      for (let j = pairCount; j < adds.length; j += 1) {
-        const aLine = adds[j];
-        if (aLine) {
-          addEnriched.push({ line: aLine, segments: null });
+      const matches = pairChangedLines(
+        dels.map((d) => d.text),
+        adds.map((a) => a.text),
+      );
+      const delSegMap = new Map<number, ReadonlyArray<InlineSegment>>();
+      const addSegMap = new Map<number, ReadonlyArray<InlineSegment>>();
+
+      for (const m of matches) {
+        const dLine = dels[m.delIndex];
+        const aLine = adds[m.addIndex];
+        if (!dLine || !aLine) {
+          continue;
         }
+        const pair = computeInlineWordDiff(dLine.text, aLine.text);
+        delSegMap.set(m.delIndex, pair.delSegments);
+        addSegMap.set(m.addIndex, pair.addSegments);
       }
+
+      const delEnriched: EnrichedLine[] = dels.map((dLine, idx) => ({
+        line: dLine,
+        segments: delSegMap.get(idx) ?? null,
+      }));
+      const addEnriched: EnrichedLine[] = adds.map((aLine, idx) => ({
+        line: aLine,
+        segments: addSegMap.get(idx) ?? null,
+      }));
 
       for (const d of delEnriched) {
         unified.push(d);
       }
+      for (const m of delMetas) {
+        unified.push({ line: m, segments: null });
+      }
       for (const a of addEnriched) {
         unified.push(a);
       }
+      for (const m of addMetas) {
+        unified.push({ line: m, segments: null });
+      }
 
-      const maxLen = Math.max(delEnriched.length, addEnriched.length);
-      for (let j = 0; j < maxLen; j += 1) {
+      // Align split rows on matched line anchors so unrelated insertions sit cleanly across empty cells.
+      let di = 0;
+      let ai = 0;
+      for (const m of matches) {
+        while (di < m.delIndex && ai < m.addIndex) {
+          split.push({ left: delEnriched[di] ?? null, right: addEnriched[ai] ?? null });
+          di += 1;
+          ai += 1;
+        }
+        while (di < m.delIndex) {
+          split.push({ left: delEnriched[di] ?? null, right: null });
+          di += 1;
+        }
+        while (ai < m.addIndex) {
+          split.push({ left: null, right: addEnriched[ai] ?? null });
+          ai += 1;
+        }
+        split.push({ left: delEnriched[m.delIndex] ?? null, right: addEnriched[m.addIndex] ?? null });
+        di = m.delIndex + 1;
+        ai = m.addIndex + 1;
+      }
+      while (di < delEnriched.length && ai < addEnriched.length) {
+        split.push({ left: delEnriched[di] ?? null, right: addEnriched[ai] ?? null });
+        di += 1;
+        ai += 1;
+      }
+      while (di < delEnriched.length) {
+        split.push({ left: delEnriched[di] ?? null, right: null });
+        di += 1;
+      }
+      while (ai < addEnriched.length) {
+        split.push({ left: null, right: addEnriched[ai] ?? null });
+        ai += 1;
+      }
+
+      const maxMeta = Math.max(delMetas.length, addMetas.length);
+      for (let k = 0; k < maxMeta; k += 1) {
+        const dm = delMetas[k];
+        const am = addMetas[k];
         split.push({
-          left: delEnriched[j] ?? null,
-          right: addEnriched[j] ?? null,
+          left: dm ? { line: dm, segments: null } : null,
+          right: am ? { line: am, segments: null } : null,
         });
       }
       continue;
@@ -205,7 +287,7 @@ function renderUnifiedTable(hunk: DiffHunk): HTMLElement {
   const wrap = el("div", "diff-table-wrap");
   const table = el("table", "diff-table");
   const tbody = document.createElement("tbody");
-  const { unified } = enrichHunkLines(hunk.lines);
+  const { unified } = getEnrichedHunk(hunk);
 
   for (const entry of unified) {
     const { line } = entry;
@@ -247,7 +329,7 @@ function renderSplitTable(hunk: DiffHunk): HTMLElement {
   table.appendChild(colgroup);
 
   const tbody = document.createElement("tbody");
-  const { split } = enrichHunkLines(hunk.lines);
+  const { split } = getEnrichedHunk(hunk);
 
   for (const pair of split) {
     const tr = document.createElement("tr");
@@ -571,58 +653,7 @@ export function renderDiffPane(
     body.dataset["collapsed"] = String(collapsed);
 
     if (!collapsed) {
-      if (diff.message && diff.hunks.length === 0) {
-        body.appendChild(el("div", "diff-message", diff.message));
-      } else {
-        for (const hunk of diff.hunks) {
-          const hunkHeader = el("div", "hunk-header");
-          hunkHeader.dataset["hunkId"] = hunk.id;
-          hunkHeader.dataset["focusedHunk"] = String(state.focusedHunkId === hunk.id);
-          hunkHeader.appendChild(el("span", "hunk-range", hunk.header));
-
-          if (state.scope === "uncommitted" && hunk.patch.length > 0 && diff.kind !== "untracked") {
-            const isStaged = diff.section === "staged";
-            const hunkBtn = el(
-              "button",
-              "btn btn-ghost",
-              isStaged ? "Unstage Hunk" : "Stage Hunk",
-            );
-            hunkBtn.type = "button";
-            hunkBtn.disabled = state.busy;
-            hunkBtn.addEventListener("click", () =>
-              callbacks.onStageHunk(hunk.patch, isStaged ? "unstage" : "stage"),
-            );
-            hunkHeader.appendChild(hunkBtn);
-          }
-
-          body.appendChild(hunkHeader);
-          body.appendChild(
-            state.diffStyle === "split" ? renderSplitTable(hunk) : renderUnifiedTable(hunk),
-          );
-        }
-
-        if (diff.truncated) {
-          const truncBar = el("div", "diff-truncation-bar");
-          const shownCount = diff.hunks.reduce((sum, h) => sum + h.lines.length, 0);
-          truncBar.appendChild(
-            el(
-              "span",
-              undefined,
-              `Diff truncated: showing ${shownCount.toLocaleString()} of ${diff.totalLines.toLocaleString()} lines.`,
-            ),
-          );
-          const loadBtn = el(
-            "button",
-            "btn",
-            state.loadingFullKey === diff.key ? "Loading…" : "Load Full Diff",
-          );
-          loadBtn.type = "button";
-          loadBtn.disabled = state.loadingFullKey === diff.key;
-          loadBtn.addEventListener("click", () => callbacks.onLoadFullDiff(diff));
-          truncBar.appendChild(loadBtn);
-          body.appendChild(truncBar);
-        }
-      }
+      populateDiffCardBody(body, diff, state, callbacks);
     }
 
     card.appendChild(body);
@@ -631,4 +662,97 @@ export function renderDiffPane(
 
   mount.appendChild(scroll);
   return scroll;
+}
+
+/**
+ * Renders (or lazily populates) the hunks and truncation footer inside a diff card body.
+ * Exported so callers can expand collapsed cards in place without re-rendering the diff pane.
+ */
+export function populateDiffCardBody(
+  body: HTMLElement,
+  diff: FileDiff,
+  state: Pick<
+    DiffRenderState,
+    "scope" | "diffStyle" | "focusedHunkId" | "confirmDiscardHunkId" | "loadingFullKey" | "busy"
+  >,
+  callbacks: Pick<
+    DiffCallbacks,
+    "onStageHunk" | "onRequestDiscardHunk" | "onConfirmDiscardHunk" | "onLoadFullDiff"
+  >,
+): void {
+  body.innerHTML = "";
+  body.dataset["populated"] = "true";
+
+  if (diff.message && diff.hunks.length === 0) {
+    body.appendChild(el("div", "diff-message", diff.message));
+    return;
+  }
+
+  for (const hunk of diff.hunks) {
+    const hunkHeader = el("div", "hunk-header");
+    hunkHeader.dataset["hunkId"] = hunk.id;
+    hunkHeader.dataset["focusedHunk"] = String(state.focusedHunkId === hunk.id);
+    hunkHeader.appendChild(el("span", "hunk-range", hunk.header));
+
+    if (state.scope === "uncommitted" && hunk.patch.length > 0 && diff.kind !== "untracked") {
+      const isStaged = diff.section === "staged";
+      const actionsWrap = el("div", "hunk-actions");
+
+      if (!isStaged) {
+        if (state.confirmDiscardHunkId === hunk.id) {
+          const confirmBtn = el("button", "btn btn-danger", "Confirm Discard");
+          confirmBtn.type = "button";
+          confirmBtn.disabled = state.busy;
+          confirmBtn.addEventListener("click", () => callbacks.onConfirmDiscardHunk(hunk.patch));
+
+          const cancelBtn = el("button", "btn btn-ghost", "Cancel");
+          cancelBtn.type = "button";
+          cancelBtn.addEventListener("click", () => callbacks.onRequestDiscardHunk(null));
+          actionsWrap.append(confirmBtn, cancelBtn);
+        } else {
+          const discardBtn = el("button", "btn btn-ghost", "Discard Hunk");
+          discardBtn.type = "button";
+          discardBtn.disabled = state.busy;
+          discardBtn.addEventListener("click", () => callbacks.onRequestDiscardHunk(hunk.id));
+          actionsWrap.appendChild(discardBtn);
+        }
+      }
+
+      const hunkBtn = el("button", "btn btn-ghost", isStaged ? "Unstage Hunk" : "Stage Hunk");
+      hunkBtn.type = "button";
+      hunkBtn.disabled = state.busy;
+      hunkBtn.addEventListener("click", () =>
+        callbacks.onStageHunk(hunk.patch, isStaged ? "unstage" : "stage"),
+      );
+      actionsWrap.appendChild(hunkBtn);
+      hunkHeader.appendChild(actionsWrap);
+    }
+
+    body.appendChild(hunkHeader);
+    body.appendChild(
+      state.diffStyle === "split" ? renderSplitTable(hunk) : renderUnifiedTable(hunk),
+    );
+  }
+
+  if (diff.truncated) {
+    const truncBar = el("div", "diff-truncation-bar");
+    const shownCount = diff.hunks.reduce((sum, h) => sum + h.lines.length, 0);
+    truncBar.appendChild(
+      el(
+        "span",
+        undefined,
+        `Diff truncated: showing ${shownCount.toLocaleString()} of ${diff.totalLines.toLocaleString()} lines.`,
+      ),
+    );
+    const loadBtn = el(
+      "button",
+      "btn",
+      state.loadingFullKey === diff.key ? "Loading…" : "Load Full Diff",
+    );
+    loadBtn.type = "button";
+    loadBtn.disabled = state.loadingFullKey === diff.key;
+    loadBtn.addEventListener("click", () => callbacks.onLoadFullDiff(diff));
+    truncBar.appendChild(loadBtn);
+    body.appendChild(truncBar);
+  }
 }

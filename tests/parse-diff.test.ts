@@ -56,6 +56,34 @@ describe("parseUnifiedDiff", () => {
     assert.equal(file.totalLines, 10);
     assert.equal(file.added, 10);
     assert.equal(file.hunks[0]?.lines.length, 4);
+    assert.ok(file.hunks[0]?.patch.includes("diff --git a/huge.txt b/huge.txt"));
+    assert.ok(file.hunks[0]?.patch.includes("new file mode 100644"));
+  });
+
+  it("preserves deleted file and rename headers in hunk patches", () => {
+    const raw = [
+      "diff --git a/removed.ts b/removed.ts",
+      "deleted file mode 100644",
+      "--- a/removed.ts",
+      "+++ /dev/null",
+      "@@ -1 +0,0 @@",
+      "-export const gone = true;",
+      "diff --git a/old-name.ts b/new-name.ts",
+      "similarity index 80%",
+      "rename from old-name.ts",
+      "rename to new-name.ts",
+      "--- a/old-name.ts",
+      "+++ b/new-name.ts",
+      "@@ -1 +1 @@",
+      "-export const n = 1;",
+      "+export const n = 2;",
+      "",
+    ].join("\n");
+
+    const files = parseUnifiedDiff(raw, { section: "staged", maxLinesPerFile: 400 });
+    assert.equal(files.length, 2);
+    assert.ok(files[0]?.hunks[0]?.patch.includes("deleted file mode 100644"));
+    assert.ok(files[1]?.hunks[0]?.patch.includes("rename from old-name.ts\nrename to new-name.ts"));
   });
 
   it("handles binary files and pure renames", () => {

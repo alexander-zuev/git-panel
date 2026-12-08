@@ -380,20 +380,26 @@ async function main(): Promise<void> {
   server.registerTool(
     "app_stage_hunk",
     {
-      title: "Stage or unstage a single diff hunk",
-      description: "Applies a single unified diff hunk patch to or from the index.",
+      title: "Stage, unstage, or discard a single diff hunk",
+      description: "Applies a single unified diff hunk patch to the index or reverses it in the working tree.",
       inputSchema: {
         repoPath: z.string(),
         patch: z.string(),
-        direction: z.enum(["stage", "unstage"]),
+        direction: z.enum(["stage", "unstage", "discard"]),
       },
       _meta: APP_ONLY_META,
     },
     async (args) => {
       try {
         await applyHunkPatch(args.repoPath, args.patch, args.direction);
+        const verb =
+          args.direction === "discard"
+            ? "discarded"
+            : args.direction === "unstage"
+              ? "unstaged"
+              : "staged";
         return {
-          content: [{ type: "text", text: `Hunk ${args.direction}d` }],
+          content: [{ type: "text", text: `Hunk ${verb}` }],
           structuredContent: { ok: true },
         };
       } catch (err) {
@@ -472,6 +478,7 @@ async function main(): Promise<void> {
         baseBranch: z.string().nullable().optional(),
         collapsedSections: z.array(z.string()).optional(),
         collapsedDirs: z.array(z.string()).optional(),
+        commitDrafts: z.record(z.string(), z.string()).optional(),
       },
       _meta: APP_ONLY_META,
     },
@@ -486,6 +493,7 @@ async function main(): Promise<void> {
         if (args.baseBranch !== undefined) patch["baseBranch"] = args.baseBranch;
         if (args.collapsedSections !== undefined) patch["collapsedSections"] = args.collapsedSections;
         if (args.collapsedDirs !== undefined) patch["collapsedDirs"] = args.collapsedDirs;
+        if (args.commitDrafts !== undefined) patch["commitDrafts"] = args.commitDrafts;
         const saved = await prefsStore.save(patch);
         return {
           content: [{ type: "text", text: "Saved preferences" }],

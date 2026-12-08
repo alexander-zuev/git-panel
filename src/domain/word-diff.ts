@@ -8,13 +8,141 @@ export type InlineDiffPair = {
   readonly addSegments: ReadonlyArray<InlineSegment>;
 };
 
+export type LineMatch = {
+  readonly delIndex: number;
+  readonly addIndex: number;
+};
+
 const MAX_LINE_CHARS = 600;
 const MAX_TOKENS = 160;
+const MAX_PAIR_BLOCK = 64;
+const MIN_LINE_SIMILARITY = 0.42;
 
 function tokenize(line: string): ReadonlyArray<string> {
   // Split into identifiers/numbers, whitespace runs, and single punctuation chars.
   const matches = line.match(/[A-Za-z0-9_]+|\s+|[^\sA-Za-z0-9_]/g);
   return matches ?? (line.length > 0 ? [line] : []);
+}
+
+function tokenizeNonWhitespace(line: string): ReadonlyArray<string> {
+  if (line.length > MAX_LINE_CHARS) {
+    return [];
+  }
+  return line.match(/[A-Za-z0-9_]+|[^\sA-Za-z0-9_]/g) ?? [];
+}
+
+function tokenBag(tokens: ReadonlyArray<string>): ReadonlyMap<string, number> {
+  const counts = new Map<string, number>();
+  for (const tok of tokens) {
+    counts.set(tok, (counts.get(tok) ?? 0) + 1);
+  }
+  return counts;
+}
+
+function lineSimilarity(
+  aCount: number,
+  aBag: ReadonlyMap<string, number>,
+  bCount: number,
+  bBag: ReadonlyMap<string, number>,
+): number {
+  if (aCount === 0 || bCount === 0) {
+    return 0;
+  }
+  let common = 0;
+  for (const [tok, ca] of aBag) {
+    const cb = bBag.get(tok);
+    if (cb !== undefined) {
+      common += ca < cb ? ca : cb;
+    }
+  }
+  return (2 * common) / (aCount + bCount);
+}
+
+/**
+ * Monotonically pairs deleted and added lines within a contiguous change block
+ * using token-level Sørensen–Dice similarity so unrelated insertions/deletions
+ * are never falsely word-diffed together.
+ */
+export function pairChangedLines(
+  dels: ReadonlyArray<string>,
+  adds: ReadonlyArray<string>,
+): ReadonlyArray<LineMatch> {
+  const m = dels.length;
+  const n = adds.length;
+  if (m === 0 || n === 0 || m > MAX_PAIR_BLOCK || n > MAX_PAIR_BLOCK) {
+    return [];
+  }
+
+  const delToks = dels.map(tokenizeNonWhitespace);
+  const addToks = adds.map(tokenizeNonWhitespace);
+  const delBags = delToks.map(tokenBag);
+  const addBags = addToks.map(tokenBag);
+
+  const scores: Float64Array[] = Array.from({ length: m }, (_, i) => {
+    const row = new Float64Array(n);
+    const aLen = delToks[i]?.length ?? 0;
+    const aBag = delBags[i];
+    if (!aBag || aLen === 0) {
+      return row;
+    }
+    for (let j = 0; j < n; j += 1) {
+      const bLen = addToks[j]?.length ?? 0;
+      const bBag = addBags[j];
+      if (!bBag || bLen === 0) {
+        continue;
+      }
+      const sim = lineSimilarity(aLen, aBag, bLen, bBag);
+      if (sim >= MIN_LINE_SIMILARITY) {
+        row[j] = sim;
+      }
+    }
+    return row;
+  });
+
+  // DP: dp[i][j] = max sum of similarities for dels[i..] and adds[j..].
+  const dp: Float64Array[] = Array.from({ length: m + 1 }, () => new Float64Array(n + 1));
+  for (let i = m - 1; i >= 0; i -= 1) {
+    const row = dp[i];
+    const nextRow = dp[i + 1];
+    const scoreRow = scores[i];
+    if (!row || !nextRow || !scoreRow) {
+      continue;
+    }
+    for (let j = n - 1; j >= 0; j -= 1) {
+      let best = Math.max(nextRow[j] ?? 0, row[j + 1] ?? 0);
+      const sim = scoreRow[j] ?? 0;
+      if (sim > 0) {
+        const paired = sim + (nextRow[j + 1] ?? 0);
+        if (paired > best) {
+          best = paired;
+        }
+      }
+      row[j] = best;
+    }
+  }
+
+  const matches: LineMatch[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    const sim = scores[i]?.[j] ?? 0;
+    const cur = dp[i]?.[j] ?? 0;
+    const diag = dp[i + 1]?.[j + 1] ?? 0;
+    const down = dp[i + 1]?.[j] ?? 0;
+    const right = dp[i]?.[j + 1] ?? 0;
+
+    if (sim > 0 && Math.abs(cur - (sim + diag)) < 1e-9) {
+      matches.push({ delIndex: i, addIndex: j });
+      i += 1;
+      j += 1;
+    } else if (down >= right) {
+      i += 1;
+    } else {
+      j += 1;
+    }
+  }
+
+  return matches;
 }
 
 function mergeAdjacent(segments: ReadonlyArray<InlineSegment>): ReadonlyArray<InlineSegment> {

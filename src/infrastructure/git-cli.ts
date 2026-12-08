@@ -1,13 +1,12 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, open, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdtemp, open, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 import {
   ZERO_STAT,
   type ChangeKind,
-  type CommitSummary,
   type DiffScope,
   type DiffSectionKind,
   type DiffStat,
@@ -34,6 +33,15 @@ const MAX_BUFFER_BYTES = 32 * 1024 * 1024;
 const UNTRACKED_STAT_MAX_BYTES = 512 * 1024;
 const UNTRACKED_DIFF_MAX_BYTES = 2 * 1024 * 1024;
 const MAX_UNTRACKED_STAT_FILES = 150;
+const MAX_FINGERPRINT_STAT_FILES = 250;
+const DIFF_SAFE_CONFIG = [
+  "-c",
+  "diff.noprefix=false",
+  "-c",
+  "diff.mnemonicPrefix=false",
+  "-c",
+  "core.quotepath=false",
+] as const;
 const DEFAULT_SCAN_SUBDIRS = ["projects", "code", "dev", "src", "workspace"] as const;
 
 export class GitCommandError extends Error {
@@ -102,27 +110,37 @@ async function runGit(repoPath: string, args: ReadonlyArray<string>): Promise<st
   }
 }
 
-/**
- * Resolves any directory inside a Git repository or worktree to its top-level root.
- */
-export async function resolveRepoRoot(candidatePath: string): Promise<string> {
+async function resolveRepoDirs(
+  candidatePath: string,
+): Promise<{ readonly root: string; readonly gitDir: string }> {
   const expanded = candidatePath.startsWith("~/")
     ? join(homedir(), candidatePath.slice(2))
     : candidatePath;
   const absolute = resolve(expanded);
   try {
-    const out = await runGit(absolute, ["rev-parse", "--show-toplevel"]);
-    const trimmed = out.trim();
-    if (!trimmed) {
+    const out = await runGit(absolute, ["rev-parse", "--show-toplevel", "--git-dir"]);
+    const lines = out.trim().split("\n");
+    const root = lines[0]?.trim() ?? "";
+    const rawGitDir = lines[1]?.trim() ?? "";
+    if (!root) {
       throw new RepoNotFoundError(candidatePath);
     }
-    return trimmed;
+    const gitDir = rawGitDir ? resolve(absolute, rawGitDir) : join(root, ".git");
+    return { root, gitDir };
   } catch (err) {
     if (err instanceof RepoNotFoundError) {
       throw err;
     }
     throw new RepoNotFoundError(candidatePath, err);
   }
+}
+
+/**
+ * Resolves any directory inside a Git repository or worktree to its top-level root.
+ */
+export async function resolveRepoRoot(candidatePath: string): Promise<string> {
+  const { root } = await resolveRepoDirs(candidatePath);
+  return root;
 }
 
 async function resolveSafeFilePath(repoRoot: string, repoRelativePath: string): Promise<string> {
@@ -135,28 +153,22 @@ async function resolveSafeFilePath(repoRoot: string, repoRelativePath: string): 
   return candidate;
 }
 
-async function detectMergeState(repoRoot: string): Promise<string | null> {
-  try {
-    const gitDirOut = await runGit(repoRoot, ["rev-parse", "--git-dir"]);
-    const gitDir = resolve(repoRoot, gitDirOut.trim());
-    const checks: ReadonlyArray<readonly [string, string]> = [
-      ["MERGE_HEAD", "MERGING"],
-      ["REBASE_HEAD", "REBASING"],
-      ["rebase-merge", "REBASING"],
-      ["rebase-apply", "REBASING"],
-      ["CHERRY_PICK_HEAD", "CHERRY-PICKING"],
-      ["REVERT_HEAD", "REVERTING"],
-    ];
-    for (const [marker, label] of checks) {
-      try {
-        await stat(join(gitDir, marker));
-        return label;
-      } catch {
-        // Marker not present.
-      }
+async function detectMergeStateFromGitDir(gitDir: string): Promise<string | null> {
+  const checks: ReadonlyArray<readonly [string, string]> = [
+    ["MERGE_HEAD", "MERGING"],
+    ["REBASE_HEAD", "REBASING"],
+    ["rebase-merge", "REBASING"],
+    ["rebase-apply", "REBASING"],
+    ["CHERRY_PICK_HEAD", "CHERRY-PICKING"],
+    ["REVERT_HEAD", "REVERTING"],
+  ];
+  for (const [marker, label] of checks) {
+    try {
+      await stat(join(gitDir, marker));
+      return label;
+    } catch {
+      // Marker not present.
     }
-  } catch {
-    return null;
   }
   return null;
 }
@@ -226,39 +238,46 @@ async function listBaseBranchCandidates(repoRoot: string, currentHead: string): 
     }
   };
 
-  try {
-    const originHead = await runGit(repoRoot, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]);
-    const stripped = originHead.trim().replace(/^origin\//, "");
-    pushUnique(stripped);
-    pushUnique(originHead.trim());
-  } catch {
-    // No origin/HEAD configured.
-  }
-
-  for (const common of ["main", "master", "develop", "origin/main", "origin/master"]) {
-    try {
-      await runGit(repoRoot, ["rev-parse", "--verify", "--quiet", common]);
-      pushUnique(common);
-    } catch {
-      // Branch ref does not exist.
-    }
-  }
-
-  try {
-    const branchOut = await runGit(repoRoot, [
+  const [originHeadRes, refsRes] = await Promise.allSettled([
+    runGit(repoRoot, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]),
+    runGit(repoRoot, [
       "for-each-ref",
       "--sort=-committerdate",
       "--format=%(refname:short)",
       "refs/heads",
-    ]);
-    for (const line of branchOut.split("\n")) {
-      pushUnique(line);
+      "refs/remotes/origin",
+    ]),
+  ]);
+
+  if (originHeadRes.status === "fulfilled") {
+    const originHead = originHeadRes.value.trim();
+    const stripped = originHead.replace(/^origin\//, "");
+    pushUnique(stripped);
+    pushUnique(originHead);
+  }
+
+  const allRefs =
+    refsRes.status === "fulfilled"
+      ? refsRes.value
+          .split("\n")
+          .map((line) => line.trim())
+          .filter((line) => line.length > 0 && line !== "origin/HEAD")
+      : [];
+  const refSet = new Set(allRefs);
+
+  for (const common of ["main", "master", "develop", "origin/main", "origin/master"]) {
+    if (refSet.has(common)) {
+      pushUnique(common);
+    }
+  }
+
+  for (const ref of allRefs) {
+    if (!ref.startsWith("origin/")) {
+      pushUnique(ref);
       if (candidates.length >= 16) {
         break;
       }
     }
-  } catch {
-    // Ignore ref enumeration failures on unborn repos.
   }
 
   return candidates;
@@ -269,10 +288,10 @@ export async function getRepoStatus(
   scope: DiffScope,
   requestedBaseBranch: string | null = null,
 ): Promise<RepoStatusPayload> {
-  const root = await resolveRepoRoot(repoPath);
+  const { root, gitDir } = await resolveRepoDirs(repoPath);
   const [porcelainRaw, mergeState] = await Promise.all([
     runGit(root, ["status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all"]),
-    detectMergeState(root),
+    detectMergeStateFromGitDir(gitDir),
   ]);
 
   const parsed = parsePorcelainV2(porcelainRaw, mergeState);
@@ -383,32 +402,56 @@ export async function getProjectDiffs(
   repoPath: string,
   options: GetDiffsOptions,
 ): Promise<ProjectDiffsResponse> {
-  const status = await getRepoStatus(repoPath, options.scope, options.baseBranch);
-  const root = status.repoPath;
+  const root = await resolveRepoRoot(repoPath);
   const explicitPaths = options.paths && options.paths.length > 0 ? options.paths : null;
   const maxFiles = explicitPaths ? Number.POSITIVE_INFINITY : (options.maxFiles ?? 50);
 
-  const kindByPath = new Map<string, ChangeKind>();
-  for (const e of status.entries) {
-    const kind = e.conflicted ? "conflicted" : (e.unstagedKind ?? e.stagedKind ?? "modified");
-    kindByPath.set(e.path, kind);
-  }
-
   if (options.scope === "branch") {
-    if (!status.baseBranch || status.branch.unborn) {
+    const porcelainRaw = await runGit(root, [
+      "status",
+      "--porcelain=v2",
+      "-z",
+      "--branch",
+      "--untracked-files=no",
+    ]);
+    const parsedBranch = parsePorcelainV2(porcelainRaw);
+    if (parsedBranch.branch.unborn) {
       return { diffs: [], totalDiffFiles: 0, omittedFiles: 0 };
     }
-    const targetPaths = explicitPaths ?? status.entries.slice(0, maxFiles).map((e) => e.path);
-    const totalDiffFiles = explicitPaths ? explicitPaths.length : status.entries.length;
+
+    let resolvedBase = options.baseBranch;
+    if (!resolvedBase) {
+      const baseBranches = await listBaseBranchCandidates(root, parsedBranch.branch.head);
+      resolvedBase = baseBranches[0] ?? null;
+    }
+    if (!resolvedBase) {
+      return { diffs: [], totalDiffFiles: 0, omittedFiles: 0 };
+    }
+
+    const nameStatusRaw = await runGit(root, [
+      "diff",
+      "--name-status",
+      "-z",
+      `${resolvedBase}...HEAD`,
+    ]);
+    const branchEntries = parseBranchNameStatusZ(nameStatusRaw, new Map());
+    const kindByPath = new Map<string, ChangeKind>();
+    for (const e of branchEntries) {
+      kindByPath.set(e.path, e.unstagedKind ?? e.stagedKind ?? "modified");
+    }
+
+    const targetPaths = explicitPaths ?? branchEntries.slice(0, maxFiles).map((e) => e.path);
+    const totalDiffFiles = explicitPaths ? explicitPaths.length : branchEntries.length;
     if (targetPaths.length === 0) {
       return { diffs: [], totalDiffFiles, omittedFiles: 0 };
     }
     const raw = await runGit(root, [
+      ...DIFF_SAFE_CONFIG,
       "diff",
       "--no-color",
       "--unified=3",
       "--no-ext-diff",
-      `${status.baseBranch}...HEAD`,
+      `${resolvedBase}...HEAD`,
       "--",
       ...targetPaths,
     ]);
@@ -424,22 +467,32 @@ export async function getProjectDiffs(
     };
   }
 
+  // Lightweight porcelain-only status avoids repeating numstat, ref scans, and untracked file reads.
+  const porcelainRaw = await runGit(root, [
+    "status",
+    "--porcelain=v2",
+    "-z",
+    "--branch",
+    "--untracked-files=all",
+  ]);
+  const parsed = parsePorcelainV2(porcelainRaw);
+
   const wanted = options.section ?? "all";
   const pathFilter = explicitPaths ? new Set(explicitPaths) : null;
 
   const stagedEntries =
     wanted === "all" || wanted === "staged"
-      ? status.entries.filter((e) => e.stagedKind !== null && (!pathFilter || pathFilter.has(e.path)))
+      ? parsed.entries.filter((e) => e.stagedKind !== null && (!pathFilter || pathFilter.has(e.path)))
       : [];
   const trackedUnstagedEntries =
     wanted === "all" || wanted === "unstaged"
-      ? status.entries.filter(
+      ? parsed.entries.filter(
           (e) => e.tracked && e.unstagedKind !== null && (!pathFilter || pathFilter.has(e.path)),
         )
       : [];
   const untrackedEntries =
     wanted === "all" || wanted === "unstaged"
-      ? status.entries.filter((e) => !e.tracked && (!pathFilter || pathFilter.has(e.path)))
+      ? parsed.entries.filter((e) => !e.tracked && (!pathFilter || pathFilter.has(e.path)))
       : [];
 
   const totalDiffFiles =
@@ -457,9 +510,28 @@ export async function getProjectDiffs(
 
   if (stagedSelected.length > 0) {
     const stagedPaths = stagedSelected.map((e) => e.path);
-    const stagedArgs = status.branch.unborn
-      ? ["diff", "--cached", "--no-color", "--unified=3", "--no-ext-diff", EMPTY_TREE_OID, "--", ...stagedPaths]
-      : ["diff", "--cached", "--no-color", "--unified=3", "--no-ext-diff", "--", ...stagedPaths];
+    const stagedArgs = parsed.branch.unborn
+      ? [
+          ...DIFF_SAFE_CONFIG,
+          "diff",
+          "--cached",
+          "--no-color",
+          "--unified=3",
+          "--no-ext-diff",
+          EMPTY_TREE_OID,
+          "--",
+          ...stagedPaths,
+        ]
+      : [
+          ...DIFF_SAFE_CONFIG,
+          "diff",
+          "--cached",
+          "--no-color",
+          "--unified=3",
+          "--no-ext-diff",
+          "--",
+          ...stagedPaths,
+        ];
     const stagedRaw = await runGit(root, stagedArgs);
     const stagedKindMap = new Map<string, ChangeKind>();
     for (const e of stagedSelected) {
@@ -479,6 +551,7 @@ export async function getProjectDiffs(
   if (trackedUnstagedSelected.length > 0) {
     const unstagedPaths = trackedUnstagedSelected.map((e) => e.path);
     const unstagedRaw = await runGit(root, [
+      ...DIFF_SAFE_CONFIG,
       "diff",
       "--no-color",
       "--unified=3",
@@ -516,8 +589,8 @@ export async function getProjectDiffs(
               kind: "untracked",
               binary: false,
               truncated: true,
-              totalLines: entry.unstagedStat.added,
-              added: entry.unstagedStat.added,
+              totalLines: 0,
+              added: 0,
               removed: 0,
               hunks: [],
               message: `Untracked file too large to inline (${info.size.toLocaleString()} bytes)`,
@@ -554,76 +627,6 @@ export async function getProjectDiffs(
     totalDiffFiles,
     omittedFiles: Math.max(0, totalDiffFiles - selectedCount),
   };
-}
-
-export async function getCommitHistory(
-  repoPath: string,
-  limit = 50,
-  query = "",
-): Promise<ReadonlyArray<CommitSummary>> {
-  const root = await resolveRepoRoot(repoPath);
-  const args = [
-    "log",
-    `-${Math.max(1, Math.min(limit, 200))}`,
-    "--format=%H%x1f%h%x1f%s%x1f%an%x1f%cr%x1f%D%x00",
-  ];
-  const trimmed = query.trim();
-  if (trimmed.length > 0) {
-    args.push(`--grep=${trimmed}`, "--regexp-ignore-case");
-  }
-  try {
-    const raw = await runGit(root, args);
-    const commits: CommitSummary[] = [];
-    for (const record of raw.split("\0")) {
-      const cleaned = record.trim();
-      if (!cleaned) {
-        continue;
-      }
-      const fields = cleaned.split("\x1f");
-      const sha = fields[0]?.trim() ?? "";
-      if (!sha) {
-        continue;
-      }
-      const refsRaw = fields[5]?.trim() ?? "";
-      const refs = refsRaw
-        ? refsRaw
-            .split(",")
-            .map((r) => r.trim())
-            .filter(Boolean)
-        : [];
-      commits.push({
-        sha,
-        shortSha: fields[1]?.trim() ?? sha.slice(0, 7),
-        subject: fields[2]?.trim() ?? "(no subject)",
-        author: fields[3]?.trim() ?? "",
-        relativeDate: fields[4]?.trim() ?? "",
-        refs,
-      });
-    }
-    return commits;
-  } catch {
-    return [];
-  }
-}
-
-export async function getCommitDiff(
-  repoPath: string,
-  sha: string,
-  maxLinesPerFile: number,
-): Promise<ReadonlyArray<FileDiff>> {
-  const root = await resolveRepoRoot(repoPath);
-  const raw = await runGit(root, [
-    "show",
-    "--format=",
-    "--no-color",
-    "--unified=3",
-    "--no-ext-diff",
-    sha,
-  ]);
-  return parseUnifiedDiff(raw, {
-    section: "branch",
-    maxLinesPerFile,
-  });
 }
 
 export async function stagePaths(repoPath: string, paths: ReadonlyArray<string>): Promise<void> {
@@ -678,7 +681,7 @@ export async function unstagePaths(repoPath: string, paths: ReadonlyArray<string
 export async function applyHunkPatch(
   repoPath: string,
   patch: string,
-  direction: "stage" | "unstage",
+  direction: "stage" | "unstage" | "discard",
 ): Promise<void> {
   const root = await resolveRepoRoot(repoPath);
   const dir = await mkdtemp(join(tmpdir(), "git-panel-patch-"));
@@ -686,9 +689,11 @@ export async function applyHunkPatch(
   try {
     await writeFile(patchFile, patch, "utf8");
     const args =
-      direction === "unstage"
-        ? ["apply", "--cached", "--reverse", "--whitespace=nowarn", patchFile]
-        : ["apply", "--cached", "--whitespace=nowarn", patchFile];
+      direction === "discard"
+        ? ["apply", "--reverse", "--whitespace=nowarn", patchFile]
+        : direction === "unstage"
+          ? ["apply", "--cached", "--reverse", "--whitespace=nowarn", patchFile]
+          : ["apply", "--cached", "--whitespace=nowarn", patchFile];
     await runGit(root, args);
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -700,19 +705,29 @@ export async function restorePaths(
   paths: ReadonlyArray<string>,
   options: { readonly includeUntracked: boolean },
 ): Promise<void> {
-  const status = await getRepoStatus(repoPath, "uncommitted");
-  const root = status.repoPath;
+  const root = await resolveRepoRoot(repoPath);
+  const porcelainRaw = await runGit(root, [
+    "status",
+    "--porcelain=v2",
+    "-z",
+    "--untracked-files=all",
+  ]);
+  const parsed = parsePorcelainV2(porcelainRaw);
   const targetSet = paths.length > 0 ? new Set(paths) : null;
 
   const trackedTargets: string[] = [];
   const untrackedTargets: string[] = [];
 
-  for (const entry of status.entries) {
+  for (const entry of parsed.entries) {
     if (targetSet && !targetSet.has(entry.path)) {
       continue;
     }
     if (entry.tracked) {
-      trackedTargets.push(entry.path);
+      // Only restore files that actually have unstaged working-tree edits;
+      // staged-only deletions (D ) or newly staged files (A ) are not in the worktree diff.
+      if (entry.unstagedKind !== null) {
+        trackedTargets.push(entry.path);
+      }
     } else if (options.includeUntracked) {
       untrackedTargets.push(entry.path);
     }
@@ -754,8 +769,8 @@ export async function commitChanges(
 }
 
 /**
- * Computes a fast lightweight fingerprint of the repository's HEAD and working
- * tree status for visibility-gated live auto-refresh.
+ * Computes a fast fingerprint of HEAD, index status, and dirty worktree file
+ * metadata (mtime + size) so saves to already-modified files trigger auto-refresh.
  */
 export async function getRepoFingerprint(repoPath: string): Promise<string> {
   const root = await resolveRepoRoot(repoPath);
@@ -764,9 +779,38 @@ export async function getRepoFingerprint(repoPath: string): Promise<string> {
     "--porcelain=v2",
     "-z",
     "--branch",
-    "--untracked-files=normal",
+    "--untracked-files=all",
   ]);
-  return createHash("sha1").update(statusRaw).digest("hex").slice(0, 16);
+  const parsed = parsePorcelainV2(statusRaw);
+
+  const trackedDirty: string[] = [];
+  const untracked: string[] = [];
+  for (const entry of parsed.entries) {
+    if (entry.tracked && entry.unstagedKind !== null) {
+      trackedDirty.push(entry.path);
+    } else if (!entry.tracked) {
+      untracked.push(entry.path);
+    }
+  }
+
+  const statTargets = [...trackedDirty, ...untracked].slice(0, MAX_FINGERPRINT_STAT_FILES);
+  const statTokens = await Promise.all(
+    statTargets.map(async (relPath) => {
+      try {
+        const info = await lstat(join(root, relPath));
+        return `${relPath}:${info.mtimeMs}:${info.size}`;
+      } catch {
+        return `${relPath}:missing`;
+      }
+    }),
+  );
+
+  const hash = createHash("sha1").update(statusRaw);
+  for (const tok of statTokens) {
+    hash.update("\0");
+    hash.update(tok);
+  }
+  return hash.digest("hex").slice(0, 16);
 }
 
 async function resolveScanDirs(extraScanDirs: ReadonlyArray<string>): Promise<ReadonlyArray<string>> {

@@ -22,13 +22,25 @@ import {
   type UiPrefs,
   type ViewMode,
 } from "../domain/git-types.ts";
-import { renderDiffPane, type DiffTab } from "./diff-renderer.ts";
+import {
+  populateDiffCardBody,
+  renderDiffPane,
+  type DiffCallbacks,
+  type DiffTab,
+} from "./diff-renderer.ts";
 import {
   pickRandomLoadingEntry,
   renderLoadingScreen,
   type LoadingEntry,
 } from "./loading-screen.ts";
-import { renderChangesPane } from "./tree-renderer.ts";
+import {
+  canCommitChanges,
+  renderChangesFooter,
+  renderChangesHeader,
+  renderChangesTree,
+  type TreeCallbacks,
+  type TreeRenderState,
+} from "./tree-renderer.ts";
 
 type BootstrapPayload = {
   readonly repos: ReadonlyArray<RepoDescriptor>;
@@ -43,6 +55,22 @@ type ContextMenuState =
 
 type PinnedFileTab = Extract<DiffTab, { readonly kind: "file" }> & {
   readonly pinned: boolean;
+};
+
+type ShellDom = {
+  readonly root: HTMLElement;
+  readonly repoBarSlot: HTMLElement;
+  readonly bannerSlot: HTMLElement;
+  readonly loadingSlot: HTMLElement;
+  readonly narrowTabsSlot: HTMLElement;
+  readonly workspaceEl: HTMLElement;
+  readonly diffPaneEl: HTMLElement;
+  readonly resizerEl: HTMLElement;
+  readonly changesPaneEl: HTMLElement;
+  readonly headerSlot: HTMLElement;
+  readonly treeScrollEl: HTMLElement;
+  readonly footerSlot: HTMLElement;
+  readonly overlaySlot: HTMLElement;
 };
 
 type ClientState = {
@@ -80,10 +108,11 @@ type ClientState = {
   loadingFullKey: string | null;
   confirmRestoreAll: boolean;
   confirmRestoreKey: string | null;
+  confirmDiscardHunkId: string | null;
   commitMessage: string;
+  commitDrafts: Record<string, string>;
   amendMode: boolean;
   errorMessage: string | null;
-  noticeMessage: string | null;
   canUpdateContext: boolean;
   contextMenu: ContextMenuState | null;
   lastFingerprint: string | null;
@@ -91,6 +120,7 @@ type ClientState = {
 
 const AUTO_COLLAPSE_FOLDER_THRESHOLD = 50;
 const AUTO_POLL_MS = 3500;
+const DRAFT_SAVE_DEBOUNCE_MS = 400;
 
 const app = new App({ name: "Git Panel", version: "1.0.0" }, {});
 
@@ -129,24 +159,31 @@ const state: ClientState = {
   loadingFullKey: null,
   confirmRestoreAll: false,
   confirmRestoreKey: null,
+  confirmDiscardHunkId: null,
   commitMessage: "",
+  commitDrafts: {},
   amendMode: false,
   errorMessage: null,
-  noticeMessage: null,
   canUpdateContext: false,
   contextMenu: null,
   lastFingerprint: null,
 };
 
-let shellEl: HTMLElement | null = null;
+let shellDom: ShellDom | null = null;
 let diffScrollEl: HTMLElement | null = null;
 let scrollObserver: IntersectionObserver | null = null;
 let suppressScrollSyncUntil = 0;
 let refreshSeq = 0;
+let draftSaveTimer: number | null = null;
+let refreshOpenRepoPopoverList: (() => void) | null = null;
 
 function basenameOf(path: string): string {
   const parts = path.replace(/[\\/]+$/, "").split(/[\\/]/);
   return parts[parts.length - 1] || path;
+}
+
+function prefersReducedMotion(): boolean {
+  return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 }
 
 function extractStructured<T>(result: {
@@ -181,7 +218,22 @@ function applyPrefs(prefs: UiPrefs): void {
   state.baseBranch = prefs.baseBranch;
   state.collapsedSections = new Set(prefs.collapsedSections);
   state.collapsedDirs = new Set(prefs.collapsedDirs);
+  state.commitDrafts = { ...prefs.commitDrafts };
   state.activeDiffTabId = prefs.scope === "branch" ? "branch" : "uncommitted";
+}
+
+function loadDraftForRepo(repoPath: string | null): void {
+  state.commitMessage = repoPath ? (state.commitDrafts[repoPath] ?? "") : "";
+}
+
+function schedulePersistDrafts(): void {
+  if (draftSaveTimer !== null) {
+    window.clearTimeout(draftSaveTimer);
+  }
+  draftSaveTimer = window.setTimeout(() => {
+    draftSaveTimer = null;
+    void persistPrefs();
+  }, DRAFT_SAVE_DEBOUNCE_MS);
 }
 
 async function persistPrefs(): Promise<void> {
@@ -195,10 +247,88 @@ async function persistPrefs(): Promise<void> {
       baseBranch: state.baseBranch,
       collapsedSections: [...state.collapsedSections],
       collapsedDirs: [...state.collapsedDirs],
+      commitDrafts: state.commitDrafts,
     });
   } catch {
     // Non-fatal: UI still operates with in-memory prefs.
   }
+}
+
+function ensureShellDom(): ShellDom | null {
+  const root = document.getElementById("app");
+  if (!root) {
+    return null;
+  }
+  if (shellDom && shellDom.root === root) {
+    return shellDom;
+  }
+
+  root.innerHTML = "";
+
+  const repoBarSlot = document.createElement("div");
+  repoBarSlot.className = "repo-bar-slot";
+
+  const bannerSlot = document.createElement("div");
+  bannerSlot.className = "banner-slot";
+
+  const loadingSlot = document.createElement("div");
+  loadingSlot.className = "loading-slot";
+
+  const narrowTabsSlot = document.createElement("div");
+  narrowTabsSlot.className = "narrow-tabs-slot";
+
+  const workspaceEl = document.createElement("div");
+  workspaceEl.className = "workspace";
+  workspaceEl.hidden = true;
+
+  const diffPaneEl = document.createElement("main");
+  diffPaneEl.className = "diff-pane";
+
+  const resizerEl = document.createElement("div");
+  resizerEl.className = "pane-resizer";
+  resizerEl.setAttribute("role", "separator");
+  resizerEl.setAttribute("aria-orientation", "vertical");
+  resizerEl.title = "Drag to resize Git panel";
+
+  const changesPaneEl = document.createElement("aside");
+  changesPaneEl.className = "changes-pane";
+  changesPaneEl.style.setProperty("--sidebar-width", `${state.sidebarWidthPx}px`);
+
+  const headerSlot = document.createElement("div");
+  headerSlot.className = "panel-header-slot";
+
+  const treeScrollEl = document.createElement("div");
+  treeScrollEl.className = "tree-scroll";
+  treeScrollEl.setAttribute("role", "tree");
+
+  const footerSlot = document.createElement("div");
+  footerSlot.className = "commit-footer-slot";
+
+  changesPaneEl.append(headerSlot, treeScrollEl, footerSlot);
+  attachResizerBehavior(resizerEl, changesPaneEl);
+  workspaceEl.append(diffPaneEl, resizerEl, changesPaneEl);
+
+  const overlaySlot = document.createElement("div");
+  overlaySlot.className = "overlay-slot";
+
+  root.append(repoBarSlot, bannerSlot, loadingSlot, narrowTabsSlot, workspaceEl, overlaySlot);
+
+  shellDom = {
+    root,
+    repoBarSlot,
+    bannerSlot,
+    loadingSlot,
+    narrowTabsSlot,
+    workspaceEl,
+    diffPaneEl,
+    resizerEl,
+    changesPaneEl,
+    headerSlot,
+    treeScrollEl,
+    footerSlot,
+    overlaySlot,
+  };
+  return shellDom;
 }
 
 function filteredEntries() {
@@ -374,14 +504,15 @@ function navigateHunk(delta: -1 | 1): void {
     h.dataset["focusedHunk"] = String(h === nextEl);
   }
   suppressScrollSyncUntil = Date.now() + 500;
-  nextEl.scrollIntoView({ block: "center", behavior: "smooth" });
+  // Keyboard/toolbar hunk navigation jumps immediately without animated lag.
+  nextEl.scrollIntoView({ block: "center", behavior: "instant" });
 }
 
 function updateActiveRowHighlight(): void {
-  if (!shellEl) {
+  if (!shellDom) {
     return;
   }
-  const rows = shellEl.querySelectorAll<HTMLElement>(".tree-row[data-file-key]");
+  const rows = shellDom.treeScrollEl.querySelectorAll<HTMLElement>(".tree-row[data-file-key]");
   for (const row of rows) {
     row.dataset["active"] = String(row.dataset["fileKey"] === state.activeKey);
   }
@@ -437,7 +568,7 @@ async function ensureFileDiffLoaded(path: string, section: "staged" | "unstaged"
     return;
   }
   const expectedKey = `${section}:${path}`;
-  if (state.diffs.some((d) => d.key === expectedKey || (section === "unstaged" && d.path === path))) {
+  if (state.diffs.some((d) => d.key === expectedKey)) {
     return;
   }
   try {
@@ -445,7 +576,7 @@ async function ensureFileDiffLoaded(path: string, section: "staged" | "unstaged"
       repoPath: state.activeRepo,
       scope: state.scope,
       baseBranch: state.baseBranch,
-      section: state.scope === "branch" ? "branch" : "all",
+      section: state.scope === "branch" ? "branch" : section,
       paths: [path],
       maxLinesPerFile: 400,
     });
@@ -458,12 +589,13 @@ async function ensureFileDiffLoaded(path: string, section: "staged" | "unstaged"
     }
   } catch (err) {
     state.errorMessage = err instanceof Error ? err.message : String(err);
+    renderBanner();
   }
 }
 
 async function loadDiffsOnly(repoPath: string): Promise<void> {
   state.loadingDiffs = true;
-  render();
+  renderDiffRegion({ preserveScroll: true });
   try {
     const diffRes = await callTool<ProjectDiffsResponse>("app_get_diff", {
       repoPath,
@@ -477,9 +609,10 @@ async function loadDiffsOnly(repoPath: string): Promise<void> {
     state.omittedFiles = diffRes.omittedFiles;
   } catch (err) {
     state.errorMessage = err instanceof Error ? err.message : String(err);
+    renderBanner();
   } finally {
     state.loadingDiffs = false;
-    render();
+    renderDiffRegion({ preserveScroll: true });
   }
 }
 
@@ -532,25 +665,21 @@ async function hydrateRepos(extraPath: string | null): Promise<void> {
       const first = merged[0];
       if (first) {
         state.activeRepo = first.path;
+        loadDraftForRepo(first.path);
         void persistPrefs();
         void refreshRepo(first.path);
         return;
       }
     }
 
-    const existingBar = shellEl?.querySelector(".repo-bar");
-    const popoverOpen = Boolean(
-      document.getElementById("repo-switcher-popover")?.matches(":popover-open"),
-    );
-    if (state.status && existingBar && !popoverOpen) {
-      existingBar.replaceWith(renderRepoSwitcherBar());
-    } else {
-      render();
+    renderRepoBar();
+    if (!state.status) {
+      renderLoadingOrWorkspace();
     }
   } catch {
     state.hydratingRepos = false;
     if (!state.status) {
-      render();
+      renderLoadingOrWorkspace();
     }
   }
 }
@@ -564,6 +693,7 @@ async function refreshRepo(repoPath?: string, silent = false): Promise<void> {
   const switchingRepo =
     (repoPath !== undefined && repoPath !== state.activeRepo) ||
     (state.status !== null && state.status.repoPath !== target);
+
   if (!silent) {
     if (switchingRepo) {
       state.loadingEntry = pickRandomLoadingEntry(state.loadingEntry);
@@ -573,7 +703,7 @@ async function refreshRepo(repoPath?: string, silent = false): Promise<void> {
       state.activeDiffTabId = state.scope === "branch" ? "branch" : "uncommitted";
       state.folderRenderLimits.clear();
       state.amendMode = false;
-      state.commitMessage = "";
+      loadDraftForRepo(target);
       state.lastFingerprint = null;
     }
     state.busy = true;
@@ -581,8 +711,9 @@ async function refreshRepo(repoPath?: string, silent = false): Promise<void> {
     state.errorMessage = null;
     state.confirmRestoreAll = false;
     state.confirmRestoreKey = null;
+    state.confirmDiscardHunkId = null;
     state.contextMenu = null;
-    render();
+    renderAll({ preserveDiffScroll: !switchingRepo });
   }
 
   try {
@@ -594,9 +725,13 @@ async function refreshRepo(repoPath?: string, silent = false): Promise<void> {
     if (seq !== refreshSeq) {
       return;
     }
+    const wasUnloaded = state.status === null;
     state.status = status;
     state.activeRepo = status.repoPath;
     state.baseBranch = status.baseBranch;
+    if (wasUnloaded && state.commitMessage.length === 0) {
+      loadDraftForRepo(status.repoPath);
+    }
 
     if (!state.repos.some((r) => r.path === status.repoPath)) {
       const now = Date.now();
@@ -632,7 +767,7 @@ async function refreshRepo(repoPath?: string, silent = false): Promise<void> {
     }
 
     if (!silent) {
-      render();
+      renderAll({ preserveDiffScroll: !switchingRepo && !wasUnloaded });
     }
 
     const diffRes = await callTool<ProjectDiffsResponse>("app_get_diff", {
@@ -667,27 +802,33 @@ async function refreshRepo(repoPath?: string, silent = false): Promise<void> {
     if (seq === refreshSeq) {
       state.busy = false;
       state.loadingDiffs = false;
-      render();
+      renderAll({ preserveDiffScroll: !switchingRepo, silent });
     }
   }
 }
 
-async function runMutation(fn: () => Promise<void>, notice?: string): Promise<void> {
+async function runMutation(fn: () => Promise<void>): Promise<void> {
   state.busy = true;
   state.errorMessage = null;
-  state.noticeMessage = null;
   state.contextMenu = null;
-  render();
+  state.confirmRestoreAll = false;
+  state.confirmRestoreKey = null;
+  state.confirmDiscardHunkId = null;
+  renderBanner();
+  renderOverlay();
+  renderChangesHeaderRegion();
+  renderChangesFooterRegion();
+  renderDiffRegion({ preserveScroll: true });
   try {
     await fn();
-    if (notice) {
-      state.noticeMessage = notice;
-    }
     await refreshRepo();
   } catch (err) {
     state.errorMessage = err instanceof Error ? err.message : String(err);
     state.busy = false;
-    render();
+    renderBanner();
+    renderChangesHeaderRegion();
+    renderChangesFooterRegion();
+    renderDiffRegion({ preserveScroll: true });
   }
 }
 
@@ -712,18 +853,23 @@ async function openFileInHost(relPath: string): Promise<void> {
     return;
   }
   const fullPath = `${state.activeRepo.replace(/\/$/, "")}/${relPath}`;
-  const uri = `file://${encodeURI(fullPath)}`;
+  const encodedPath = fullPath.split("/").map(encodeURIComponent).join("/");
+  const uri = `file://${encodedPath}`;
   try {
-    await app.request(
+    const res = await app.request(
       {
         method: "com.google.antigravity/toggle-aux-pane",
         params: { tabType: "fileView", uri },
       },
       z.object({ isError: z.boolean().optional() }).passthrough(),
     );
+    if (res.isError) {
+      state.errorMessage = `Open File tab is only available in side-pane conversations (${relPath}).`;
+      renderBanner();
+    }
   } catch {
     state.errorMessage = `Open File tab is only available in side-pane conversations (${relPath}).`;
-    render();
+    renderBanner();
   }
 }
 
@@ -769,22 +915,22 @@ function openSingleFileTab(item: SectionFileItem, pin = false): void {
   state.collapsedDiffKeys.delete(`${section}:${item.path}`);
   state.collapsedDiffKeys.delete(`branch:${item.path}`);
 
-  const isNarrow = (shellEl?.clientWidth ?? 0) < 760;
+  const isNarrow = (shellDom?.root.clientWidth ?? 0) < 760;
   if (isNarrow && !state.splitNarrow) {
     state.narrowTab = "diff";
+    renderNarrowTabs();
   }
 
-  const alreadyLoaded = state.diffs.some(
-    (d) => d.path === item.path && (d.section === section || state.scope === "branch"),
-  );
+  updateActiveRowHighlight();
+
+  const expectedKey = `${section}:${item.path}`;
+  const alreadyLoaded = state.diffs.some((d) => d.key === expectedKey);
   if (alreadyLoaded) {
-    render();
-    diffScrollEl?.scrollTo({ top: 0, behavior: "instant" });
+    renderDiffRegion({ preserveScroll: false });
   } else {
-    render();
+    renderDiffRegion({ preserveScroll: false });
     void ensureFileDiffLoaded(item.path, section).then(() => {
-      render();
-      diffScrollEl?.scrollTo({ top: 0, behavior: "instant" });
+      renderDiffRegion({ preserveScroll: false });
     });
   }
 }
@@ -821,7 +967,7 @@ async function sendDiffSummaryToAgent(): Promise<void> {
   }
 }
 
-function renderRepoSwitcherBar(): HTMLElement {
+function buildRepoSwitcherBar(): HTMLElement {
   const bar = document.createElement("div");
   bar.className = "repo-bar";
 
@@ -882,7 +1028,6 @@ function renderRepoSwitcherBar(): HTMLElement {
   chevron.innerHTML = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 6 8 9.5 11.5 6"/></svg>`;
   trigger.appendChild(chevron);
 
-  // Searchable Repo / Worktree Switcher Popover
   const popover = document.createElement("div");
   popover.id = "repo-switcher-popover";
   popover.className = "repo-popover";
@@ -1041,6 +1186,8 @@ function renderRepoSwitcherBar(): HTMLElement {
     }
   };
 
+  refreshOpenRepoPopoverList = () => populateRepoList(searchInput.value);
+
   searchInput.addEventListener("input", () => {
     state.repoSearchQuery = searchInput.value;
     populateRepoList(searchInput.value);
@@ -1073,21 +1220,14 @@ function renderRepoSwitcherBar(): HTMLElement {
   refreshBtn.disabled = state.busy;
   refreshBtn.innerHTML = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13 8a5 5 0 1 1-1.3-3.4"/><path d="M13 3v2.5h-2.5"/></svg>`;
   refreshBtn.addEventListener("click", () => {
-    void callTool<{ readonly repos: ReadonlyArray<RepoDescriptor> }>("app_list_repos", {
-      ...(state.activeRepo ? { extraPath: state.activeRepo } : {}),
-    })
-      .then((res) => {
-        state.repos = res.repos;
-      })
-      .catch(() => undefined)
-      .finally(() => void refreshRepo());
+    void hydrateRepos(state.activeRepo).finally(() => void refreshRepo());
   });
 
   bar.append(prevBtn, trigger, nextBtn, refreshBtn, popover);
   return bar;
 }
 
-function renderContextMenu(): HTMLElement | null {
+function buildContextMenu(): HTMLElement | null {
   const ctx = state.contextMenu;
   if (!ctx) {
     return null;
@@ -1107,6 +1247,7 @@ function renderContextMenu(): HTMLElement | null {
     btn.textContent = label;
     btn.addEventListener("click", () => {
       state.contextMenu = null;
+      renderOverlay();
       onClick();
     });
     menu.appendChild(btn);
@@ -1134,8 +1275,9 @@ function renderContextMenu(): HTMLElement | null {
         addAction(
           item.kind === "untracked" ? "Delete Untracked File" : "Discard Changes",
           () => {
-            state.confirmRestoreKey = `${item.section}:${item.path}`;
-            render();
+            // Diff cards always use `unstaged:<path>` regardless of sidebar groupBy mode.
+            state.confirmRestoreKey = `unstaged:${item.path}`;
+            openSingleFileTab({ ...item, section: "unstaged" }, false);
           },
           true,
         );
@@ -1143,33 +1285,32 @@ function renderContextMenu(): HTMLElement | null {
       addSep();
       addAction("Unstaged Changes", () => {
         state.activeDiffTabId = "unstaged";
-        render();
+        renderDiffRegion({ preserveScroll: false });
       });
       addAction("Staged Changes", () => {
         state.activeDiffTabId = "staged";
-        render();
+        renderDiffRegion({ preserveScroll: false });
       });
       addSep();
     }
     addAction("Copy Path", () => {
       const full = state.activeRepo ? `${state.activeRepo}/${item.path}` : item.path;
       void copyText(full);
-      render();
     });
     addAction("Copy Relative Path", () => {
       void copyText(item.path);
-      render();
     });
     addSep();
     addAction("Open File Diff", () => openSingleFileTab(item, false));
     addAction("Open File Diff (New Tab)", () => openSingleFileTab(item, true));
     addAction("Jump in Project Diff", () => {
       state.activeDiffTabId = state.scope === "branch" ? "branch" : "uncommitted";
-      const isNarrow = (shellEl?.clientWidth ?? 0) < 760;
+      const isNarrow = (shellDom?.root.clientWidth ?? 0) < 760;
       if (isNarrow && !state.splitNarrow) {
         state.narrowTab = "diff";
+        renderNarrowTabs();
       }
-      render();
+      renderDiffRegion({ preserveScroll: false });
       requestAnimationFrame(() => scrollToDiffForItem(item));
     });
     addAction("View File", () => void openFileInHost(item.path));
@@ -1191,18 +1332,16 @@ function renderContextMenu(): HTMLElement | null {
     addAction("Copy Folder Path", () => {
       const full = state.activeRepo ? `${state.activeRepo}/${folder.fullPath}` : folder.fullPath;
       void copyText(full);
-      render();
     });
     addAction("Copy Relative Path", () => {
       void copyText(folder.fullPath);
-      render();
     });
   }
 
   return menu;
 }
 
-function attachResizerBehavior(resizer: HTMLElement): void {
+function attachResizerBehavior(resizer: HTMLElement, changesPaneEl: HTMLElement): void {
   resizer.addEventListener("pointerdown", (startEv) => {
     startEv.preventDefault();
     resizer.setPointerCapture(startEv.pointerId);
@@ -1214,7 +1353,7 @@ function attachResizerBehavior(resizer: HTMLElement): void {
       const delta = startX - moveEv.clientX;
       const clamped = Math.max(260, Math.min(540, startWidth + delta));
       state.sidebarWidthPx = clamped;
-      document.documentElement.style.setProperty("--sidebar-width", `${clamped}px`);
+      changesPaneEl.style.setProperty("--sidebar-width", `${clamped}px`);
     };
 
     const onUp = (): void => {
@@ -1230,70 +1369,71 @@ function attachResizerBehavior(resizer: HTMLElement): void {
   });
 }
 
-function render(): void {
-  const root = document.getElementById("app");
-  if (!root) {
-    return;
-  }
-  shellEl = root;
-  root.dataset["narrowTab"] = state.narrowTab;
-  root.dataset["splitNarrow"] = String(state.splitNarrow);
-  document.documentElement.style.setProperty("--sidebar-width", `${state.sidebarWidthPx}px`);
-
-  // Preserve active input focus across re-renders (filter box or commit box).
-  const activeEl = document.activeElement;
-  const activeClass =
-    activeEl instanceof HTMLInputElement || activeEl instanceof HTMLTextAreaElement
-      ? activeEl.className
-      : null;
-  const selectionStart =
-    activeEl instanceof HTMLInputElement || activeEl instanceof HTMLTextAreaElement
-      ? activeEl.selectionStart
-      : null;
+function renderRepoBar(): void {
+  const dom = ensureShellDom();
+  if (!dom) return;
 
   const isLoadingRepo = !state.status && (state.busy || state.hydratingRepos);
-
-  root.innerHTML = "";
-  if (!isLoadingRepo || state.repos.length > 0) {
-    root.appendChild(renderRepoSwitcherBar());
-  }
-
-  if (state.errorMessage) {
-    const banner = document.createElement("div");
-    banner.className = "status-banner";
-    const text = document.createElement("span");
-    text.textContent = state.errorMessage;
-    const closeBtn = document.createElement("button");
-    closeBtn.className = "btn btn-ghost";
-    closeBtn.type = "button";
-    closeBtn.textContent = "Dismiss";
-    closeBtn.addEventListener("click", () => {
-      state.errorMessage = null;
-      render();
-    });
-    banner.append(text, closeBtn);
-    root.appendChild(banner);
-  }
-
-  if (!state.status) {
-    if (isLoadingRepo) {
-      const sublabel =
-        state.loadingEntry.kind === "quote"
-          ? state.activeRepo
-            ? `Loading ${basenameOf(state.activeRepo)}…`
-            : "Loading Git Panel…"
-          : undefined;
-      root.appendChild(renderLoadingScreen(state.loadingEntry, sublabel));
-    } else {
-      const empty = document.createElement("div");
-      empty.className = "empty-pane";
-      empty.textContent = "Pick a repository or worktree above.";
-      root.appendChild(empty);
-    }
+  if (isLoadingRepo && state.repos.length === 0) {
+    dom.repoBarSlot.innerHTML = "";
+    refreshOpenRepoPopoverList = null;
     return;
   }
 
-  // Narrow-mode switcher (hidden by @container query when width >= 760px)
+  const openPopover = dom.repoBarSlot.querySelector<HTMLElement>("#repo-switcher-popover");
+  if (openPopover?.matches(":popover-open") && refreshOpenRepoPopoverList) {
+    refreshOpenRepoPopoverList();
+    return;
+  }
+
+  dom.repoBarSlot.innerHTML = "";
+  dom.repoBarSlot.appendChild(buildRepoSwitcherBar());
+}
+
+function renderBanner(): void {
+  const dom = ensureShellDom();
+  if (!dom) return;
+  dom.bannerSlot.innerHTML = "";
+  if (!state.errorMessage) {
+    return;
+  }
+  const banner = document.createElement("div");
+  banner.className = "status-banner";
+  const text = document.createElement("span");
+  text.textContent = state.errorMessage;
+  const closeBtn = document.createElement("button");
+  closeBtn.className = "btn btn-ghost";
+  closeBtn.type = "button";
+  closeBtn.textContent = "Dismiss";
+  closeBtn.addEventListener("click", () => {
+    state.errorMessage = null;
+    renderBanner();
+  });
+  banner.append(text, closeBtn);
+  dom.bannerSlot.appendChild(banner);
+}
+
+function renderOverlay(): void {
+  const dom = ensureShellDom();
+  if (!dom) return;
+  dom.overlaySlot.innerHTML = "";
+  const menu = buildContextMenu();
+  if (menu) {
+    dom.overlaySlot.appendChild(menu);
+  }
+}
+
+function renderNarrowTabs(): void {
+  const dom = ensureShellDom();
+  if (!dom) return;
+  dom.root.dataset["narrowTab"] = state.narrowTab;
+  dom.root.dataset["splitNarrow"] = String(state.splitNarrow);
+
+  dom.narrowTabsSlot.innerHTML = "";
+  if (!state.status) {
+    return;
+  }
+
   const narrowTabs = document.createElement("div");
   narrowTabs.className = "narrow-tabs";
   narrowTabs.setAttribute("role", "tablist");
@@ -1310,7 +1450,7 @@ function render(): void {
   changesTab.addEventListener("click", () => {
     state.splitNarrow = false;
     state.narrowTab = "changes";
-    render();
+    renderNarrowTabs();
   });
 
   const diffTab = document.createElement("button");
@@ -1333,7 +1473,7 @@ function render(): void {
   diffTab.addEventListener("click", () => {
     state.splitNarrow = false;
     state.narrowTab = "diff";
-    render();
+    renderNarrowTabs();
   });
 
   const splitNarrowBtn = document.createElement("button");
@@ -1342,30 +1482,214 @@ function render(): void {
   splitNarrowBtn.textContent = state.splitNarrow ? "Single" : "Split";
   splitNarrowBtn.addEventListener("click", () => {
     state.splitNarrow = !state.splitNarrow;
-    render();
+    renderNarrowTabs();
   });
 
   narrowTabs.append(changesTab, diffTab, splitNarrowBtn);
-  root.appendChild(narrowTabs);
+  dom.narrowTabsSlot.appendChild(narrowTabs);
+}
 
-  // Main Two-Pane Workspace (Project Diff | Resizer | Zed Git Panel)
-  const workspace = document.createElement("div");
-  workspace.className = "workspace";
+function buildDiffCallbacks(orderedDiffs: ReadonlyArray<FileDiff>): DiffCallbacks {
+  return {
+    onSelectTab: (tabId) => {
+      state.activeDiffTabId = tabId;
+      state.focusedHunkId = null;
+      state.confirmDiscardHunkId = null;
+      renderDiffRegion({ preserveScroll: false });
+    },
+    onCloseTab: (tabId) => {
+      state.pinnedFileTabs = state.pinnedFileTabs.filter((t) => t.id !== tabId);
+      if (state.activeDiffTabId === tabId) {
+        state.activeDiffTabId = state.scope === "branch" ? "branch" : "uncommitted";
+      }
+      renderDiffRegion({ preserveScroll: false });
+    },
+    onToggleDiffStyle: (style) => {
+      state.diffStyle = style;
+      void persistPrefs();
+      renderChangesHeaderRegion();
+      renderDiffRegion({ preserveScroll: true });
+    },
+    onNavigateHunk: (delta) => navigateHunk(delta),
+    onToggleCardCollapse: (key) => toggleDiffCardInPlace(key, orderedDiffs),
+    onCollapseAllDiffs: (collapse) => {
+      state.collapsedDiffKeys.clear();
+      if (collapse) {
+        for (const d of orderedDiffs) {
+          state.collapsedDiffKeys.add(d.key);
+        }
+      }
+      renderDiffRegion({ preserveScroll: true });
+    },
+    onOpenFile: (path) => void openFileInHost(path),
+    onStageAll: () =>
+      void runMutation(async () => {
+        if (!state.activeRepo) return;
+        await callTool("app_stage", { repoPath: state.activeRepo, paths: [] });
+      }),
+    onUnstageAll: () =>
+      void runMutation(async () => {
+        if (!state.activeRepo) return;
+        await callTool("app_unstage", { repoPath: state.activeRepo, paths: [] });
+      }),
+    onStageFile: (path) => {
+      // Match Zed: auto-collapse a file's staged diff card after staging from Project Diff.
+      state.collapsedDiffKeys.add(`staged:${path}`);
+      void runMutation(async () => {
+        if (!state.activeRepo) return;
+        await callTool("app_stage", { repoPath: state.activeRepo, paths: [path] });
+      });
+    },
+    onUnstageFile: (path) =>
+      void runMutation(async () => {
+        if (!state.activeRepo) return;
+        await callTool("app_unstage", { repoPath: state.activeRepo, paths: [path] });
+      }),
+    onStageHunk: (patch, direction) =>
+      void runMutation(async () => {
+        if (!state.activeRepo) return;
+        await callTool("app_stage_hunk", {
+          repoPath: state.activeRepo,
+          patch,
+          direction,
+        });
+      }),
+    onRequestDiscardHunk: (hunkId) => {
+      state.confirmDiscardHunkId = hunkId;
+      renderDiffRegion({ preserveScroll: true });
+    },
+    onConfirmDiscardHunk: (patch) =>
+      void runMutation(async () => {
+        if (!state.activeRepo) return;
+        await callTool("app_stage_hunk", {
+          repoPath: state.activeRepo,
+          patch,
+          direction: "discard",
+        });
+      }),
+    onRequestRestoreFile: (key) => {
+      state.confirmRestoreKey = key;
+      renderDiffRegion({ preserveScroll: true });
+    },
+    onConfirmRestoreFile: (path, untracked) =>
+      void runMutation(async () => {
+        if (!state.activeRepo) return;
+        await callTool("app_restore", {
+          repoPath: state.activeRepo,
+          paths: [path],
+          includeUntracked: untracked,
+        });
+      }),
+    onLoadFullDiff: (diff) => {
+      if (!state.activeRepo) return;
+      state.loadingFullKey = diff.key;
+      renderDiffRegion({ preserveScroll: true });
+      void callTool<ProjectDiffsResponse>("app_get_diff", {
+        repoPath: state.activeRepo,
+        scope: state.scope,
+        baseBranch: state.baseBranch,
+        section: diff.section,
+        paths: [diff.path],
+        maxLinesPerFile: 0,
+      })
+        .then((res) => {
+          const replacement = res.diffs.find((d) => d.key === diff.key);
+          if (replacement) {
+            state.diffs = state.diffs.map((d) => (d.key === diff.key ? replacement : d));
+          }
+        })
+        .catch((err: unknown) => {
+          state.errorMessage = err instanceof Error ? err.message : String(err);
+          renderBanner();
+        })
+        .finally(() => {
+          state.loadingFullKey = null;
+          renderDiffRegion({ preserveScroll: true });
+        });
+    },
+  };
+}
 
+function toggleDiffCardInPlace(key: string, orderedDiffs: ReadonlyArray<FileDiff>): void {
+  const collapsed = !state.collapsedDiffKeys.has(key);
+  if (collapsed) {
+    state.collapsedDiffKeys.add(key);
+  } else {
+    state.collapsedDiffKeys.delete(key);
+  }
+
+  const dom = shellDom;
+  if (!dom) return;
+
+  const card = dom.diffPaneEl.querySelector<HTMLElement>(
+    `.diff-card[data-diff-key="${CSS.escape(key)}"]`,
+  );
+  if (!card) {
+    renderDiffRegion({ preserveScroll: true });
+    return;
+  }
+
+  const chev = card.querySelector<HTMLElement>(".diff-collapse-btn .chevron");
+  if (chev) {
+    chev.dataset["collapsed"] = String(collapsed);
+  }
+  const collapseBtn = card.querySelector<HTMLElement>(".diff-collapse-btn");
+  collapseBtn?.setAttribute("aria-expanded", String(!collapsed));
+  const titleArea = card.querySelector<HTMLElement>(".diff-card-title");
+  titleArea?.setAttribute("aria-expanded", String(!collapsed));
+
+  const body = card.querySelector<HTMLElement>(".diff-card-body");
+  if (body) {
+    body.dataset["collapsed"] = String(collapsed);
+    if (!collapsed && body.dataset["populated"] !== "true") {
+      const diff = orderedDiffs.find((d) => d.key === key);
+      if (diff) {
+        const callbacks = buildDiffCallbacks(orderedDiffs);
+        populateDiffCardBody(
+          body,
+          diff,
+          {
+            scope: state.scope,
+            diffStyle: state.diffStyle,
+            focusedHunkId: state.focusedHunkId,
+            confirmDiscardHunkId: state.confirmDiscardHunkId,
+            loadingFullKey: state.loadingFullKey,
+            busy: state.busy,
+          },
+          callbacks,
+        );
+      }
+    }
+  }
+
+  // Update the toolbar Collapse All / Expand All button label in place.
+  const allCollapsed =
+    orderedDiffs.length > 0 && orderedDiffs.every((d) => state.collapsedDiffKeys.has(d.key));
+  const toolbarButtons = dom.diffPaneEl.querySelectorAll<HTMLButtonElement>(".diff-toolbar-right .btn");
+  const lastBtn = toolbarButtons[toolbarButtons.length - 1];
+  if (lastBtn && (lastBtn.textContent === "Collapse All" || lastBtn.textContent === "Expand All")) {
+    lastBtn.textContent = allCollapsed ? "Expand All" : "Collapse All";
+  }
+}
+
+function renderDiffRegion(options: { readonly preserveScroll: boolean }): void {
+  const dom = ensureShellDom();
+  if (!dom || !state.status) {
+    return;
+  }
+
+  const prevScrollTop = options.preserveScroll && diffScrollEl ? diffScrollEl.scrollTop : 0;
   const sections = computeSections();
   const tabs = buildDiffTabs();
   if (!tabs.some((t) => t.id === state.activeDiffTabId)) {
     state.activeDiffTabId = tabs[0]?.id ?? "uncommitted";
   }
   const orderedDiffs = filterAndOrderDiffs(state.diffs, sections, tabs);
-
   const tabAdded = orderedDiffs.reduce((sum, d) => sum + d.added, 0);
   const tabRemoved = orderedDiffs.reduce((sum, d) => sum + d.removed, 0);
 
-  const diffPane = document.createElement("main");
-  diffPane.className = "diff-pane";
   diffScrollEl = renderDiffPane(
-    diffPane,
+    dom.diffPaneEl,
     {
       tabs,
       activeTabId: state.activeDiffTabId,
@@ -1378,6 +1702,7 @@ function render(): void {
       diffStyle: state.diffStyle,
       collapsedDiffKeys: state.collapsedDiffKeys,
       confirmRestoreKey: state.confirmRestoreKey,
+      confirmDiscardHunkId: state.confirmDiscardHunkId,
       loadingFullKey: state.loadingFullKey,
       focusedHunkId: state.focusedHunkId,
       hasStaged: state.status.hasStaged,
@@ -1385,311 +1710,322 @@ function render(): void {
       busy: state.busy,
       loading: state.loadingDiffs,
     },
-    {
-      onSelectTab: (tabId) => {
-        state.activeDiffTabId = tabId;
-        state.focusedHunkId = null;
-        render();
-      },
-      onCloseTab: (tabId) => {
-        state.pinnedFileTabs = state.pinnedFileTabs.filter((t) => t.id !== tabId);
-        if (state.activeDiffTabId === tabId) {
-          state.activeDiffTabId = state.scope === "branch" ? "branch" : "uncommitted";
-        }
-        render();
-      },
-      onToggleDiffStyle: (style) => {
-        state.diffStyle = style;
-        void persistPrefs();
-        render();
-      },
-      onNavigateHunk: (delta) => navigateHunk(delta),
-      onToggleCardCollapse: (key) => {
-        if (state.collapsedDiffKeys.has(key)) {
-          state.collapsedDiffKeys.delete(key);
-        } else {
-          state.collapsedDiffKeys.add(key);
-        }
-        render();
-      },
-      onCollapseAllDiffs: (collapse) => {
-        state.collapsedDiffKeys.clear();
-        if (collapse) {
-          for (const d of orderedDiffs) {
-            state.collapsedDiffKeys.add(d.key);
-          }
-        }
-        render();
-      },
-      onOpenFile: (path) => void openFileInHost(path),
-      onStageAll: () =>
-        void runMutation(async () => {
-          if (!state.activeRepo) return;
-          await callTool("app_stage", { repoPath: state.activeRepo, paths: [] });
-        }),
-      onUnstageAll: () =>
-        void runMutation(async () => {
-          if (!state.activeRepo) return;
-          await callTool("app_unstage", { repoPath: state.activeRepo, paths: [] });
-        }),
-      onStageFile: (path) => {
-        // Match Zed: auto-collapse a file's staged diff card after staging from Project Diff.
-        state.collapsedDiffKeys.add(`staged:${path}`);
-        void runMutation(async () => {
-          if (!state.activeRepo) return;
-          await callTool("app_stage", { repoPath: state.activeRepo, paths: [path] });
-        });
-      },
-      onUnstageFile: (path) =>
-        void runMutation(async () => {
-          if (!state.activeRepo) return;
-          await callTool("app_unstage", { repoPath: state.activeRepo, paths: [path] });
-        }),
-      onStageHunk: (patch, direction) =>
-        void runMutation(async () => {
-          if (!state.activeRepo) return;
-          await callTool("app_stage_hunk", {
-            repoPath: state.activeRepo,
-            patch,
-            direction,
-          });
-        }),
-      onRequestRestoreFile: (key) => {
-        state.confirmRestoreKey = key;
-        render();
-      },
-      onConfirmRestoreFile: (path, untracked) =>
-        void runMutation(async () => {
-          if (!state.activeRepo) return;
-          await callTool("app_restore", {
-            repoPath: state.activeRepo,
-            paths: [path],
-            includeUntracked: untracked,
-          });
-        }),
-      onLoadFullDiff: (diff) => {
-        if (!state.activeRepo) return;
-        state.loadingFullKey = diff.key;
-        render();
-        void callTool<ProjectDiffsResponse>("app_get_diff", {
-          repoPath: state.activeRepo,
-          scope: state.scope,
-          baseBranch: state.baseBranch,
-          section: diff.section,
-          paths: [diff.path],
-          maxLinesPerFile: 0,
-        })
-          .then((res) => {
-            const replacement = res.diffs.find((d) => d.key === diff.key);
-            if (replacement) {
-              state.diffs = state.diffs.map((d) => (d.key === diff.key ? replacement : d));
-            }
-          })
-          .catch((err: unknown) => {
-            state.errorMessage = err instanceof Error ? err.message : String(err);
-          })
-          .finally(() => {
-            state.loadingFullKey = null;
-            render();
-          });
-      },
-    },
+    buildDiffCallbacks(orderedDiffs),
   );
 
-  const resizer = document.createElement("div");
-  resizer.className = "pane-resizer";
-  resizer.setAttribute("role", "separator");
-  resizer.setAttribute("aria-orientation", "vertical");
-  resizer.title = "Drag to resize Git panel";
-  attachResizerBehavior(resizer);
-
-  const changesPane = document.createElement("aside");
-  changesPane.className = "changes-pane";
-  renderChangesPane(
-    changesPane,
-    {
-      status: state.status,
-      sections,
-      view: state.view,
-      groupBy: state.groupBy,
-      diffStyle: state.diffStyle,
-      scope: state.scope,
-      filterQuery: state.filterQuery,
-      activeKey: state.activeKey,
-      collapsedSections: state.collapsedSections,
-      collapsedDirs: state.collapsedDirs,
-      folderRenderLimits: state.folderRenderLimits,
-      busy: state.busy,
-      canUpdateContext: state.canUpdateContext,
-      confirmRestoreAll: state.confirmRestoreAll,
-      commitMessage: state.commitMessage,
-      amendMode: state.amendMode,
-    },
-    {
-      onChangeScope: (scope, baseBranch) => {
-        state.scope = scope;
-        state.baseBranch = baseBranch;
-        state.activeDiffTabId = scope === "branch" ? "branch" : "uncommitted";
-        void persistPrefs();
-        void refreshRepo();
-      },
-      onChangeView: (view) => {
-        state.view = view;
-        void persistPrefs();
-        render();
-      },
-      onChangeGroupBy: (groupBy) => {
-        state.groupBy = groupBy;
-        void persistPrefs();
-        render();
-      },
-      onChangeDiffStyle: (style) => {
-        state.diffStyle = style;
-        void persistPrefs();
-        render();
-      },
-      onChangeFilter: (query) => {
-        state.filterQuery = query;
-        render();
-      },
-      onFocusDiff: () => {
-        state.activeDiffTabId = state.scope === "branch" ? "branch" : "uncommitted";
-        const isNarrow = (shellEl?.clientWidth ?? 0) < 760;
-        if (isNarrow && !state.splitNarrow) {
-          state.narrowTab = "diff";
-        }
-        render();
-        diffScrollEl?.scrollTo({ top: 0, behavior: "smooth" });
-      },
-      onToggleSection: (sectionId: SectionId) => {
-        if (state.collapsedSections.has(sectionId)) {
-          state.collapsedSections.delete(sectionId);
-        } else {
-          state.collapsedSections.add(sectionId);
-        }
-        void persistPrefs();
-        render();
-      },
-      onToggleFolder: (folderId) => {
-        if (state.collapsedDirs.has(folderId)) {
-          state.collapsedDirs.delete(folderId);
-        } else {
-          state.collapsedDirs.add(folderId);
-        }
-        void persistPrefs();
-        render();
-      },
-      onExpandFolderLimit: (folderId) => {
-        const cur = state.folderRenderLimits.get(folderId) ?? 100;
-        state.folderRenderLimits.set(folderId, cur + 200);
-        render();
-      },
-      onToggleAllFolders: (collapse) => {
-        state.collapsedDirs.clear();
-        if (collapse) {
-          for (const sec of sections) {
-            for (const node of flattenVisibleNodes(sec.nodes, new Set())) {
-              if (node._tag === "Folder") {
-                state.collapsedDirs.add(node.id);
-              }
-            }
-          }
-        }
-        void persistPrefs();
-        render();
-      },
-      onSelectFile: (item, openPinnedTab) => {
-        openSingleFileTab(item, openPinnedTab);
-      },
-      onContextMenuFile: (item, x, y) => {
-        state.contextMenu = { kind: "file", item, x, y };
-        render();
-      },
-      onContextMenuFolder: (folder, x, y) => {
-        state.contextMenu = { kind: "folder", folder, x, y };
-        render();
-      },
-      onStagePaths: (paths) =>
-        void runMutation(async () => {
-          if (!state.activeRepo) return;
-          await callTool("app_stage", { repoPath: state.activeRepo, paths });
-        }),
-      onUnstagePaths: (paths) =>
-        void runMutation(async () => {
-          if (!state.activeRepo) return;
-          await callTool("app_unstage", { repoPath: state.activeRepo, paths });
-        }),
-      onRestoreAll: () =>
-        void runMutation(async () => {
-          if (!state.activeRepo) return;
-          await callTool("app_restore", {
-            repoPath: state.activeRepo,
-            paths: [],
-            includeUntracked: false,
-          });
-        }),
-      onToggleConfirmRestoreAll: (armed) => {
-        state.confirmRestoreAll = armed;
-        render();
-      },
-      onSendContextToAgent: () => void sendDiffSummaryToAgent(),
-      onChangeCommitMessage: (val) => {
-        state.commitMessage = val;
-        // Enable/disable commit button without losing textarea cursor.
-        const btn = root.querySelector<HTMLButtonElement>(".commit-actions-row .btn-primary");
-        if (btn && state.status) {
-          btn.disabled =
-            state.busy ||
-            !(state.status.hasStaged || state.status.hasTrackedChanges || state.amendMode) ||
-            !(val.trim().length > 0 || state.amendMode);
-        }
-      },
-      onToggleAmendMode: (amend) => {
-        state.amendMode = amend;
-        if (amend && state.commitMessage.trim().length === 0 && state.status?.lastCommitSubject) {
-          state.commitMessage = state.status.lastCommitSubject;
-        }
-        render();
-      },
-      onCommit: (stageAllTracked) =>
-        void runMutation(async () => {
-          if (!state.activeRepo) return;
-          await callTool("app_commit", {
-            repoPath: state.activeRepo,
-            message: state.commitMessage,
-            amend: state.amendMode,
-            stageAllTracked,
-          });
-          state.commitMessage = "";
-          state.amendMode = false;
-        }),
-    },
-  );
-
-  workspace.append(diffPane, resizer, changesPane);
-  root.appendChild(workspace);
-
-  const ctxMenu = renderContextMenu();
-  if (ctxMenu) {
-    root.appendChild(ctxMenu);
+  if (options.preserveScroll && prevScrollTop > 0) {
+    diffScrollEl.scrollTop = prevScrollTop;
   }
-
-  if (diffScrollEl) {
-    setupScrollSync(diffScrollEl);
-  }
-
-  if (activeClass === "filter-input" || activeClass === "commit-textarea") {
-    const nextEl = root.querySelector<HTMLInputElement | HTMLTextAreaElement>(`.${activeClass}`);
-    if (nextEl) {
-      nextEl.focus();
-      if (selectionStart !== null) {
-        nextEl.setSelectionRange(selectionStart, selectionStart);
-      }
-    }
-  }
+  setupScrollSync(diffScrollEl);
 }
 
-// Dismiss floating context menu on outside click or Escape.
+function buildTreeRenderState(sections: ReadonlyArray<SectionGroup>): TreeRenderState | null {
+  if (!state.status) {
+    return null;
+  }
+  return {
+    status: state.status,
+    sections,
+    view: state.view,
+    groupBy: state.groupBy,
+    diffStyle: state.diffStyle,
+    scope: state.scope,
+    filterQuery: state.filterQuery,
+    activeKey: state.activeKey,
+    collapsedSections: state.collapsedSections,
+    collapsedDirs: state.collapsedDirs,
+    folderRenderLimits: state.folderRenderLimits,
+    busy: state.busy,
+    canUpdateContext: state.canUpdateContext,
+    confirmRestoreAll: state.confirmRestoreAll,
+    commitMessage: state.commitMessage,
+    amendMode: state.amendMode,
+  };
+}
+
+function toggleSectionInPlace(sectionId: SectionId): void {
+  const collapsed = !state.collapsedSections.has(sectionId);
+  if (collapsed) {
+    state.collapsedSections.add(sectionId);
+  } else {
+    state.collapsedSections.delete(sectionId);
+  }
+  void persistPrefs();
+
+  const dom = shellDom;
+  if (!dom) return;
+
+  const block = dom.treeScrollEl.querySelector<HTMLElement>(
+    `.section-block[data-section-id="${CSS.escape(sectionId)}"]`,
+  );
+  const body = block?.querySelector<HTMLElement>(":scope > .section-body");
+  const header = block?.querySelector<HTMLElement>(":scope > .section-header");
+  const chev = header?.querySelector<HTMLElement>(".chevron");
+
+  if (block && body && header && chev) {
+    header.setAttribute("aria-expanded", String(!collapsed));
+    chev.dataset["collapsed"] = String(collapsed);
+    body.dataset["collapsed"] = String(collapsed);
+    if (!collapsed && body.childElementCount === 0) {
+      // Section was initially collapsed; populate the tree cleanly while preserving scroll.
+      renderChangesTreeRegion();
+    }
+    return;
+  }
+
+  renderChangesTreeRegion();
+}
+
+function buildTreeCallbacks(sections: ReadonlyArray<SectionGroup>): TreeCallbacks {
+  return {
+    onChangeScope: (scope, baseBranch) => {
+      state.scope = scope;
+      state.baseBranch = baseBranch;
+      state.activeDiffTabId = scope === "branch" ? "branch" : "uncommitted";
+      void persistPrefs();
+      void refreshRepo();
+    },
+    onChangeView: (view) => {
+      state.view = view;
+      void persistPrefs();
+      renderChangesHeaderRegion();
+      renderChangesTreeRegion();
+    },
+    onChangeGroupBy: (groupBy) => {
+      state.groupBy = groupBy;
+      void persistPrefs();
+      renderChangesHeaderRegion();
+      renderChangesTreeRegion();
+      renderDiffRegion({ preserveScroll: true });
+    },
+    onChangeDiffStyle: (style) => {
+      state.diffStyle = style;
+      void persistPrefs();
+      renderChangesHeaderRegion();
+      renderDiffRegion({ preserveScroll: true });
+    },
+    onChangeFilter: (query) => {
+      state.filterQuery = query;
+      // Only update the tree and diff list; leave the header & filter input untouched.
+      renderChangesTreeRegion();
+      renderDiffRegion({ preserveScroll: true });
+    },
+    onFocusDiff: () => {
+      state.activeDiffTabId = state.scope === "branch" ? "branch" : "uncommitted";
+      const isNarrow = (shellDom?.root.clientWidth ?? 0) < 760;
+      if (isNarrow && !state.splitNarrow) {
+        state.narrowTab = "diff";
+        renderNarrowTabs();
+      }
+      renderDiffRegion({ preserveScroll: false });
+      diffScrollEl?.scrollTo({
+        top: 0,
+        behavior: prefersReducedMotion() ? "instant" : "smooth",
+      });
+    },
+    onToggleSection: (sectionId) => toggleSectionInPlace(sectionId),
+    onToggleFolder: (folderId) => {
+      if (state.collapsedDirs.has(folderId)) {
+        state.collapsedDirs.delete(folderId);
+      } else {
+        state.collapsedDirs.add(folderId);
+      }
+      void persistPrefs();
+      renderChangesTreeRegion();
+    },
+    onExpandFolderLimit: (listKey) => {
+      const defaultLimit = listKey.startsWith("section:") ? 200 : 100;
+      const cur = state.folderRenderLimits.get(listKey) ?? defaultLimit;
+      state.folderRenderLimits.set(listKey, cur + 200);
+      renderChangesTreeRegion();
+    },
+    onToggleAllFolders: (collapse) => {
+      state.collapsedDirs.clear();
+      if (collapse) {
+        for (const sec of sections) {
+          for (const node of flattenVisibleNodes(sec.nodes, new Set())) {
+            if (node._tag === "Folder") {
+              state.collapsedDirs.add(node.id);
+            }
+          }
+        }
+      }
+      void persistPrefs();
+      renderChangesTreeRegion();
+    },
+    onSelectFile: (item, openPinnedTab) => {
+      openSingleFileTab(item, openPinnedTab);
+    },
+    onContextMenuFile: (item, x, y) => {
+      state.contextMenu = { kind: "file", item, x, y };
+      renderOverlay();
+    },
+    onContextMenuFolder: (folder, x, y) => {
+      state.contextMenu = { kind: "folder", folder, x, y };
+      renderOverlay();
+    },
+    onStagePaths: (paths) =>
+      void runMutation(async () => {
+        if (!state.activeRepo) return;
+        await callTool("app_stage", { repoPath: state.activeRepo, paths });
+      }),
+    onUnstagePaths: (paths) =>
+      void runMutation(async () => {
+        if (!state.activeRepo) return;
+        await callTool("app_unstage", { repoPath: state.activeRepo, paths });
+      }),
+    onRestoreAll: () =>
+      void runMutation(async () => {
+        if (!state.activeRepo) return;
+        await callTool("app_restore", {
+          repoPath: state.activeRepo,
+          paths: [],
+          includeUntracked: false,
+        });
+      }),
+    onToggleConfirmRestoreAll: (armed) => {
+      state.confirmRestoreAll = armed;
+      renderChangesHeaderRegion();
+    },
+    onSendContextToAgent: () => void sendDiffSummaryToAgent(),
+    onChangeCommitMessage: (val) => {
+      state.commitMessage = val;
+      if (state.activeRepo) {
+        if (val.length > 0) {
+          state.commitDrafts[state.activeRepo] = val;
+        } else {
+          delete state.commitDrafts[state.activeRepo];
+        }
+        schedulePersistDrafts();
+      }
+      const btn = shellDom?.footerSlot.querySelector<HTMLButtonElement>(
+        ".commit-actions-row .btn-primary",
+      );
+      if (btn && state.status) {
+        btn.disabled = !canCommitChanges(state.status, val, state.amendMode, state.busy);
+      }
+    },
+    onToggleAmendMode: (amend) => {
+      state.amendMode = amend;
+      if (amend && state.commitMessage.trim().length === 0 && state.status?.lastCommitSubject) {
+        state.commitMessage = state.status.lastCommitSubject;
+      }
+      renderChangesFooterRegion();
+    },
+    onCommit: (stageAllTracked) =>
+      void runMutation(async () => {
+        if (!state.activeRepo || !state.status) return;
+        if (!canCommitChanges(state.status, state.commitMessage, state.amendMode, false)) {
+          return;
+        }
+        const repo = state.activeRepo;
+        await callTool("app_commit", {
+          repoPath: repo,
+          message: state.commitMessage,
+          amend: state.amendMode,
+          stageAllTracked,
+        });
+        state.commitMessage = "";
+        delete state.commitDrafts[repo];
+        state.amendMode = false;
+        void persistPrefs();
+      }),
+  };
+}
+
+function renderChangesHeaderRegion(allowSkipIfPopoverOpen = false): void {
+  const dom = ensureShellDom();
+  if (!dom || !state.status) return;
+  if (allowSkipIfPopoverOpen && dom.headerSlot.querySelector("[popover]:popover-open")) {
+    return;
+  }
+  const sections = computeSections();
+  const treeState = buildTreeRenderState(sections);
+  if (!treeState) return;
+  renderChangesHeader(dom.headerSlot, treeState, buildTreeCallbacks(sections));
+}
+
+function renderChangesTreeRegion(): void {
+  const dom = ensureShellDom();
+  if (!dom || !state.status) return;
+  const sections = computeSections();
+  const treeState = buildTreeRenderState(sections);
+  if (!treeState) return;
+  renderChangesTree(dom.treeScrollEl, treeState, buildTreeCallbacks(sections));
+}
+
+function renderChangesFooterRegion(): void {
+  const dom = ensureShellDom();
+  if (!dom || !state.status) return;
+  const sections = computeSections();
+  const treeState = buildTreeRenderState(sections);
+  if (!treeState) return;
+  renderChangesFooter(dom.footerSlot, treeState, buildTreeCallbacks(sections));
+}
+
+function renderChangesRegion(allowSkipHeaderPopover = false): void {
+  const dom = ensureShellDom();
+  if (!dom || !state.status) return;
+  const sections = computeSections();
+  const treeState = buildTreeRenderState(sections);
+  if (!treeState) return;
+  const callbacks = buildTreeCallbacks(sections);
+  if (!(allowSkipHeaderPopover && dom.headerSlot.querySelector("[popover]:popover-open"))) {
+    renderChangesHeader(dom.headerSlot, treeState, callbacks);
+  }
+  renderChangesTree(dom.treeScrollEl, treeState, callbacks);
+  renderChangesFooter(dom.footerSlot, treeState, callbacks);
+}
+
+function renderLoadingOrWorkspace(): void {
+  const dom = ensureShellDom();
+  if (!dom) return;
+
+  if (!state.status) {
+    dom.workspaceEl.hidden = true;
+    dom.narrowTabsSlot.innerHTML = "";
+    dom.loadingSlot.hidden = false;
+    dom.loadingSlot.innerHTML = "";
+
+    const isLoadingRepo = state.busy || state.hydratingRepos;
+    if (isLoadingRepo) {
+      const sublabel =
+        state.loadingEntry.kind === "quote"
+          ? state.activeRepo
+            ? `Loading ${basenameOf(state.activeRepo)}…`
+            : "Loading Git Panel…"
+          : undefined;
+      dom.loadingSlot.appendChild(renderLoadingScreen(state.loadingEntry, sublabel));
+    } else {
+      const empty = document.createElement("div");
+      empty.className = "empty-pane";
+      empty.textContent = "Pick a repository or worktree above.";
+      dom.loadingSlot.appendChild(empty);
+    }
+    return;
+  }
+
+  dom.loadingSlot.hidden = true;
+  dom.loadingSlot.innerHTML = "";
+  dom.workspaceEl.hidden = false;
+}
+
+function renderAll(options: { readonly preserveDiffScroll?: boolean; readonly silent?: boolean } = {}): void {
+  const dom = ensureShellDom();
+  if (!dom) return;
+
+  renderRepoBar();
+  renderBanner();
+  renderLoadingOrWorkspace();
+  if (state.status) {
+    renderNarrowTabs();
+    renderDiffRegion({ preserveScroll: options.preserveDiffScroll ?? true });
+    renderChangesRegion(options.silent ?? false);
+  }
+  renderOverlay();
+}
+
+// Dismiss floating context menu on outside click or Escape (never re-renders workspace).
 document.addEventListener("pointerdown", (ev) => {
   if (!state.contextMenu) {
     return;
@@ -1699,14 +2035,14 @@ document.addEventListener("pointerdown", (ev) => {
     return;
   }
   state.contextMenu = null;
-  render();
+  renderOverlay();
 });
 
 // Keyboard shortcuts: [ / ] cycle repos, n/p hunks, r refresh.
 document.addEventListener("keydown", (ev) => {
   if (ev.key === "Escape" && state.contextMenu) {
     state.contextMenu = null;
-    render();
+    renderOverlay();
     return;
   }
 
@@ -1772,6 +2108,7 @@ app.ontoolresult = (result) => {
     state.repos = payload.repos;
     applyPrefs(payload.prefs);
     state.activeRepo = payload.activeRepo;
+    loadDraftForRepo(payload.activeRepo);
     state.status = payload.status;
     if (payload.repos.length === 0) {
       state.hydratingRepos = true;
@@ -1781,18 +2118,18 @@ app.ontoolresult = (result) => {
     }
     if (payload.activeRepo) {
       if (payload.status) {
-        render();
+        renderAll({ preserveDiffScroll: false });
         void loadDiffsOnly(payload.activeRepo);
       } else {
         void refreshRepo(payload.activeRepo);
       }
     } else {
-      render();
+      renderAll({ preserveDiffScroll: false });
     }
   } catch (err) {
     state.hydratingRepos = false;
     state.errorMessage = err instanceof Error ? err.message : String(err);
-    render();
+    renderAll({ preserveDiffScroll: false });
   }
 };
 
@@ -1818,5 +2155,5 @@ async function boot(): Promise<void> {
   state.canUpdateContext = Boolean(caps?.updateModelContext);
 }
 
-render();
+renderAll({ preserveDiffScroll: false });
 void boot();
