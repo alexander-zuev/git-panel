@@ -52,6 +52,7 @@ type ClientState = {
   pinnedFileTabs: Array<Extract<DiffTab, { readonly kind: "file" }>>;
   filterQuery: string;
   repoSearchQuery: string;
+  showActiveRepos: boolean;
   showInactiveRepos: boolean;
   activeKey: string | null;
   focusedHunkId: string | null;
@@ -98,6 +99,7 @@ const state: ClientState = {
   pinnedFileTabs: [],
   filterQuery: "",
   repoSearchQuery: "",
+  showActiveRepos: true,
   showInactiveRepos: false,
   activeKey: null,
   focusedHunkId: null,
@@ -833,12 +835,22 @@ function renderRepoSwitcherBar(): HTMLElement {
     };
 
     if (grouped.active.length > 0) {
-      const activeHeading = document.createElement("div");
-      activeHeading.className = "repo-group-title";
-      activeHeading.textContent = `Active (${grouped.active.length})`;
-      listWrap.appendChild(activeHeading);
-      for (const repo of grouped.active) {
-        appendRepoRow(repo);
+      const activeExpanded = query.trim().length > 0 || state.showActiveRepos;
+      const activeToggle = document.createElement("button");
+      activeToggle.type = "button";
+      activeToggle.className = "repo-group-toggle";
+      activeToggle.setAttribute("aria-expanded", String(activeExpanded));
+      activeToggle.textContent = `${activeExpanded ? "▾" : "▸"} Active (${grouped.active.length})`;
+      activeToggle.addEventListener("click", () => {
+        state.showActiveRepos = !state.showActiveRepos;
+        populateRepoList(searchInput.value);
+      });
+      listWrap.appendChild(activeToggle);
+
+      if (activeExpanded) {
+        for (const repo of grouped.active) {
+          appendRepoRow(repo);
+        }
       }
     }
 
@@ -848,6 +860,7 @@ function renderRepoSwitcherBar(): HTMLElement {
       const toggleBtn = document.createElement("button");
       toggleBtn.type = "button";
       toggleBtn.className = "repo-group-toggle";
+      toggleBtn.setAttribute("aria-expanded", String(expanded));
       toggleBtn.textContent = `${expanded ? "▾" : "▸"} Inactive / Clean (${grouped.inactive.length})`;
       toggleBtn.addEventListener("click", () => {
         state.showInactiveRepos = !state.showInactiveRepos;
