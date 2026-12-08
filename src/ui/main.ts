@@ -36,6 +36,10 @@ type ContextMenuState =
   | { readonly kind: "file"; readonly item: SectionFileItem; readonly x: number; readonly y: number }
   | { readonly kind: "folder"; readonly folder: FolderTreeNode; readonly x: number; readonly y: number };
 
+type PinnedFileTab = Extract<DiffTab, { readonly kind: "file" }> & {
+  readonly pinned: boolean;
+};
+
 type ClientState = {
   repos: ReadonlyArray<RepoDescriptor>;
   activeRepo: string | null;
@@ -49,7 +53,7 @@ type ClientState = {
   scope: DiffScope;
   baseBranch: string | null;
   activeDiffTabId: string;
-  pinnedFileTabs: Array<Extract<DiffTab, { readonly kind: "file" }>>;
+  pinnedFileTabs: Array<PinnedFileTab>;
   filterQuery: string;
   repoSearchQuery: string;
   showActiveRepos: boolean;
@@ -325,7 +329,7 @@ function scrollToDiffForItem(item: SectionFileItem): void {
   }
   if (target) {
     suppressScrollSyncUntil = Date.now() + 600;
-    target.scrollIntoView({ block: "start", behavior: "smooth" });
+    target.scrollIntoView({ block: "start", behavior: "instant" });
   }
 }
 
@@ -619,7 +623,7 @@ async function openFileInHost(relPath: string): Promise<void> {
   }
 }
 
-function openSingleFileTab(item: SectionFileItem): void {
+function openSingleFileTab(item: SectionFileItem, pin = false): void {
   const section: "staged" | "unstaged" | "branch" =
     state.scope === "branch"
       ? "branch"
@@ -627,22 +631,58 @@ function openSingleFileTab(item: SectionFileItem): void {
         ? "staged"
         : "unstaged";
   const tabId = `file:${section}:${item.path}`;
-  if (!state.pinnedFileTabs.some((t) => t.id === tabId)) {
-    state.pinnedFileTabs.push({
+  const existingIdx = state.pinnedFileTabs.findIndex((t) => t.id === tabId);
+
+  if (existingIdx !== -1) {
+    const existing = state.pinnedFileTabs[existingIdx];
+    if (existing && pin && !existing.pinned) {
+      state.pinnedFileTabs[existingIdx] = { ...existing, pinned: true };
+    }
+  } else {
+    const nextTab: PinnedFileTab = {
       kind: "file",
       id: tabId,
       label: item.fileName,
       path: item.path,
       section,
-    });
+      pinned: pin,
+    };
+    if (!pin) {
+      // Reuse the single preview tab so clicking through files never clutters the tab bar.
+      const previewIdx = state.pinnedFileTabs.findIndex((t) => !t.pinned);
+      if (previewIdx !== -1) {
+        state.pinnedFileTabs[previewIdx] = nextTab;
+      } else {
+        state.pinnedFileTabs.push(nextTab);
+      }
+    } else {
+      state.pinnedFileTabs.push(nextTab);
+    }
   }
+
   state.activeDiffTabId = tabId;
   state.activeKey = item.key;
+  state.collapsedDiffKeys.delete(`${section}:${item.path}`);
+  state.collapsedDiffKeys.delete(`branch:${item.path}`);
+
   const isNarrow = (shellEl?.clientWidth ?? 0) < 760;
   if (isNarrow && !state.splitNarrow) {
     state.narrowTab = "diff";
   }
-  void ensureFileDiffLoaded(item.path, section).then(() => render());
+
+  const alreadyLoaded = state.diffs.some(
+    (d) => d.path === item.path && (d.section === section || state.scope === "branch"),
+  );
+  if (alreadyLoaded) {
+    render();
+    diffScrollEl?.scrollTo({ top: 0, behavior: "instant" });
+  } else {
+    render();
+    void ensureFileDiffLoaded(item.path, section).then(() => {
+      render();
+      diffScrollEl?.scrollTo({ top: 0, behavior: "instant" });
+    });
+  }
 }
 
 async function copyText(text: string): Promise<void> {
@@ -1015,12 +1055,17 @@ function renderContextMenu(): HTMLElement | null {
       render();
     });
     addSep();
-    addAction("Open Diff", () => {
+    addAction("Open File Diff", () => openSingleFileTab(item, false));
+    addAction("Open File Diff (New Tab)", () => openSingleFileTab(item, true));
+    addAction("Jump in Project Diff", () => {
       state.activeDiffTabId = state.scope === "branch" ? "branch" : "uncommitted";
+      const isNarrow = (shellEl?.clientWidth ?? 0) < 760;
+      if (isNarrow && !state.splitNarrow) {
+        state.narrowTab = "diff";
+      }
       render();
       requestAnimationFrame(() => scrollToDiffForItem(item));
     });
-    addAction("Open File Diff (Tab)", () => openSingleFileTab(item));
     addAction("View File", () => void openFileInHost(item.path));
   } else {
     const folder = ctx.folder;
@@ -1435,59 +1480,8 @@ function render(): void {
         void persistPrefs();
         render();
       },
-      onSelectFile: (item, openSingleTab) => {
-        if (openSingleTab) {
-          openSingleFileTab(item);
-          return;
-        }
-        state.activeKey = item.key;
-        const targetSection: "staged" | "unstaged" | "branch" =
-          state.scope === "branch"
-            ? "branch"
-            : item.section === "staged"
-              ? "staged"
-              : "unstaged";
-
-        // If on a single-file tab or incompatible tab, switch back to Uncommitted/matching tab.
-        if (
-          state.activeDiffTabId.startsWith("file:") ||
-          (state.activeDiffTabId === "staged" && targetSection !== "staged") ||
-          (state.activeDiffTabId === "unstaged" && targetSection !== "unstaged")
-        ) {
-          state.activeDiffTabId = state.scope === "branch" ? "branch" : "uncommitted";
-        }
-
-        const wasCollapsed =
-          state.collapsedDiffKeys.delete(`${targetSection}:${item.path}`) ||
-          state.collapsedDiffKeys.delete(`branch:${item.path}`);
-        const isNarrow = (shellEl?.clientWidth ?? 0) < 760;
-        const shouldSwitchTab = isNarrow && !state.splitNarrow && state.narrowTab === "changes";
-
-        const alreadyLoaded = state.diffs.some(
-          (d) => d.path === item.path && (d.section === targetSection || state.scope === "branch"),
-        );
-
-        if (!alreadyLoaded) {
-          if (shouldSwitchTab) {
-            state.narrowTab = "diff";
-          }
-          void ensureFileDiffLoaded(item.path, targetSection).then(() => {
-            render();
-            requestAnimationFrame(() => scrollToDiffForItem(item));
-          });
-          return;
-        }
-
-        if (shouldSwitchTab || wasCollapsed) {
-          if (shouldSwitchTab) {
-            state.narrowTab = "diff";
-          }
-          render();
-          requestAnimationFrame(() => scrollToDiffForItem(item));
-        } else {
-          updateActiveRowHighlight();
-          scrollToDiffForItem(item);
-        }
+      onSelectFile: (item, openPinnedTab) => {
+        openSingleFileTab(item, openPinnedTab);
       },
       onContextMenuFile: (item, x, y) => {
         state.contextMenu = { kind: "file", item, x, y };

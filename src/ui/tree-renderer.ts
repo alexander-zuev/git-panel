@@ -264,7 +264,7 @@ function renderFileNode(
   row.style.setProperty("--indent-level", String(Math.min(depth, 5)));
 
   const renameSuffix = item.origPath ? ` (from ${item.origPath})` : "";
-  row.title = `${item.path}${renameSuffix} [${item.kind}] — Cmd/Ctrl+click for single-file tab`;
+  row.title = `${item.path}${renameSuffix} [${item.kind}] — Click to open diff, Cmd/Ctrl+click for new tab`;
 
   const guides = createGuides(depth);
   if (guides) {
