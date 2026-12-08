@@ -149,6 +149,7 @@ button,
 }
 
 .repo-switcher-trigger {
+  anchor-name: --repo-trigger;
   flex: 1;
   min-inline-size: 0;
   display: flex;
@@ -227,7 +228,9 @@ button,
 
 @supports (position-area: block-end) {
   .repo-popover[popover] {
+    position-anchor: --repo-trigger;
     margin-block-start: 4px;
+    inline-size: anchor-size(inline);
     position-area: block-end span-inline-end;
     position-try-fallbacks: flip-block, flip-inline;
   }
