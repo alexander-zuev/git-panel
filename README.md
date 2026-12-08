@@ -1,0 +1,59 @@
+# Git Diff Tree
+
+A Zed-style Git changes panel and stacked project diff plugin (MCP App) for [Google Antigravity](https://antigravity.google).
+
+## Features
+
+- **Zed-style Changes panel:** Switch between `Tree` (compact single-child directory paths with vertical guides) and `List` views.
+- **Flexible grouping:** Group files by `Staged & Unstaged` (collapsible sections with counts), `Tracked & Untracked`, or `None`. Partially staged files (`MM`) appear in both `Staged` and `Unstaged` with separate line counts.
+- **Tri-state staging checkboxes:** Stage or unstage individual files, entire folders, or whole sections in one click, plus per-hunk `Stage Hunk` / `Unstage Hunk` inside the diff view.
+- **Stacked Project Diff with tabs:** Browse `Uncommitted Changes`, `Unstaged Changes`, `Staged Changes`, branch diffs (`Branch vs <base>`), and single-file diff tabs (`Cmd/Ctrl+click` or right-click → `Open File Diff`).
+- **Word-level diffs & layouts:** Switch between Unified and Split views with intra-line word highlights, `p`/`n` hunk navigation, scroll sync with the tree, and auto-collapse on stage.
+- **Worktree-aware switcher:** Discovers linked Git worktrees (`git worktree list`), groups repos into **Active** (dirty or open workspace root) and **Inactive / Clean**, sorts by recency, and cycles with `‹` / `›` (`[` / `]`).
+- **Large-repo protection:** Handles NUL-delimited filenames (spaces, unicode, renames), binary files, unborn repos, detached HEAD, auto-collapsed huge directories, and 400-line per-file truncation with on-demand `Load Full Diff`.
+- **Commit & Amend:** Write commit messages directly in the footer (`⌘Enter`), toggle `Amend`, or open any file in Antigravity's native file tab (`Open File`).
+
+## Install
+
+Requires Node.js 22+ and Git. The repository ships prebuilt `dist/server.mjs` and `dist/app.html` bundles, so no build step is needed after install.
+
+### Option 1: Clone into your Antigravity plugins directory
+
+```bash
+git clone https://github.com/alexander-zuev/git-diff-tree.git ~/.gemini/config/plugins/git-diff-tree
+```
+
+### Option 2: Install with the Antigravity CLI
+
+```bash
+agy plugin install https://github.com/alexander-zuev/git-diff-tree
+```
+
+Antigravity discovers plugins under `~/.gemini/config/plugins/` automatically. Open **Git Diff** from the left sidebar (full two-pane layout) or from the side pane **+** menu.
+
+## Configuration
+
+By default, the repository switcher scans active MCP workspace roots plus existing `~/projects`, `~/code`, `~/dev`, `~/src`, and `~/workspace` directories (and expands all linked Git worktrees).
+
+To add extra scan directories, set `GIT_DIFF_TREE_SCAN_DIRS` (colon-separated paths) in `mcp_config.json`.
+
+## Keyboard Shortcuts
+
+- `[` / `]`: Cycle through Active and Inactive repositories / worktrees
+- `n` / `p`: Jump to next / previous diff hunk
+- `r`: Refresh repository status and diffs
+- `Cmd/Ctrl + Click` on a file: Open a dedicated single-file diff tab
+- `Cmd/Ctrl + Enter` in commit box: Commit or amend
+
+## Development
+
+```bash
+pnpm install
+pnpm typecheck
+pnpm build
+pnpm test
+```
+
+## License
+
+[MIT](LICENSE)

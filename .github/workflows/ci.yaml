@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+jobs:
+  check-and-build:
+    name: Check and build
+    runs-on: ubuntu-latest
+    steps:
+      - id: check-out-code
+        name: Check out code
+        uses: actions/checkout@v4
+
+      - id: set-up-pnpm
+        name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - id: set-up-node
+        name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - id: install-dependencies
+        name: Install dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - id: run-typecheck
+        name: Run typecheck
+        run: pnpm typecheck
+
+      - id: build-plugin-bundle
+        name: Build plugin bundle
+        run: pnpm build
+
+      - id: verify-committed-dist
+        name: Verify committed dist bundle
+        run: git diff --exit-code dist/
+
+  tests:
+    name: Unit and integration tests
+    runs-on: ubuntu-latest
+    steps:
+      - id: check-out-code
+        name: Check out code
+        uses: actions/checkout@v4
+
+      - id: set-up-pnpm
+        name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - id: set-up-node
+        name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - id: install-dependencies
+        name: Install dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - id: run-tests
+        name: Run tests
+        run: pnpm test
+
+  required-checks:
+    name: Required checks
+    needs:
+      - check-and-build
+      - tests
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - id: verify-all-checks-passed
+        name: Verify all checks passed
+        run: |
+          if [ "${{ needs.check-and-build.result }}" != "success" ] || [ "${{ needs.tests.result }}" != "success" ]; then
+            echo "One or more required checks failed."
+            exit 1
+          fi
