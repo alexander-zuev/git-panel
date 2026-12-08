@@ -1142,7 +1142,18 @@ function render(): void {
   diffTab.type = "button";
   diffTab.setAttribute("role", "tab");
   diffTab.setAttribute("aria-selected", String(!state.splitNarrow && state.narrowTab === "diff"));
-  diffTab.textContent = `Diff (+${state.status.totalAdded.toLocaleString()} -${state.status.totalRemoved.toLocaleString()})`;
+  const diffLabel = document.createElement("span");
+  diffLabel.textContent = "Diff";
+  const diffStats = document.createElement("span");
+  diffStats.className = "diff-stats";
+  const addSpan = document.createElement("span");
+  addSpan.className = "stat-add";
+  addSpan.textContent = `+${state.status.totalAdded.toLocaleString()}`;
+  const delSpan = document.createElement("span");
+  delSpan.className = "stat-del";
+  delSpan.textContent = `-${state.status.totalRemoved.toLocaleString()}`;
+  diffStats.append(addSpan, delSpan);
+  diffTab.append(diffLabel, diffStats);
   diffTab.addEventListener("click", () => {
     state.splitNarrow = false;
     state.narrowTab = "diff";
