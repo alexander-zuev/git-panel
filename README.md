@@ -2,11 +2,13 @@
 
 A Zed-style Git panel and stacked project diff plugin (MCP App) for [Google Antigravity](https://antigravity.google).
 
+![Git Panel showing stacked project diff, word-level highlights, compact directory tree, and worktree switcher](assets/screenshot.png)
+
 ## Features
 
 - **Zed-style Changes panel:** Switch between `Tree` (compact single-child directory paths with vertical guides) and `List` views.
 - **Flexible grouping:** Group files by `Staged & Unstaged` (collapsible sections with counts), `Tracked & Untracked`, or `None`. Partially staged files (`MM`) appear in both `Staged` and `Unstaged` with separate line counts.
-- **Tri-state staging checkboxes:** Stage or unstage individual files, entire folders, or whole sections in one click, plus per-hunk `Stage Hunk` / `Unstage Hunk` inside the diff view.
+- **Tri-state staging checkboxes:** Stage or unstage individual files, entire folders, or whole sections in one click, plus per-hunk `Stage Hunk`, `Unstage Hunk`, and `Discard Hunk` inside the diff view.
 - **Stacked Project Diff with tabs:** Browse `Uncommitted Changes`, `Unstaged Changes`, `Staged Changes`, branch diffs (`Branch vs <base>`), and single-file diff tabs (`Cmd/Ctrl+click` or right-click → `Open File Diff`).
 - **Word-level diffs & layouts:** Switch between Unified and Split views with intra-line word highlights, `p`/`n` hunk navigation, scroll sync with the tree, and auto-collapse on stage.
 - **Worktree-aware switcher:** Discovers linked Git worktrees (`git worktree list`), groups repos into **Active** (dirty or open workspace root) and **Inactive / Clean**, sorts by recency, and cycles with `‹` / `›` (`[` / `]`).
@@ -40,10 +42,12 @@ To add extra scan directories, set `GIT_PANEL_SCAN_DIRS` (colon-separated paths)
 
 ## Keyboard Shortcuts
 
+- `↑` / `↓` / `←` / `→` in tree: Navigate files and expand/collapse folders
+- `Space` / `Enter` in tree: Stage or unstage the focused row / open file diff
 - `[` / `]`: Cycle through Active and Inactive repositories / worktrees
 - `n` / `p`: Jump to next / previous diff hunk
 - `r`: Refresh repository status and diffs
-- `Cmd/Ctrl + Click` on a file: Open a dedicated single-file diff tab
+- `Cmd/Ctrl + Click` on a file: Open a dedicated pinned single-file diff tab
 - `Cmd/Ctrl + Enter` in commit box: Commit or amend
 
 ## Development
