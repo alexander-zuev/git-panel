@@ -11,8 +11,9 @@ async function build() {
 
   // 1. Bundle MCP server into a standalone ESM script (keeps node builtins external).
   await esbuild.build({
-    entryPoints: [join(rootDir, "src/server/mcp-server.ts")],
-    outfile: join(distDir, "server.mjs"),
+    absWorkingDir: rootDir,
+    entryPoints: ["src/server/mcp-server.ts"],
+    outfile: "dist/server.mjs",
     bundle: true,
     format: "esm",
     platform: "node",
@@ -25,7 +26,8 @@ async function build() {
 
   // 2. Bundle UI client JS + CSS into one self-contained HTML document (CSP-safe).
   const uiBundle = await esbuild.build({
-    entryPoints: [join(rootDir, "src/ui/main.ts")],
+    absWorkingDir: rootDir,
+    entryPoints: ["src/ui/main.ts"],
     bundle: true,
     format: "esm",
     platform: "browser",

@@ -36,6 +36,8 @@ describe("git-cli integration (real temporary repos)", () => {
     const dir = await mkdtemp(join(tmpdir(), "git-diff-tree-int-"));
     try {
       await git(dir, ["init", "-b", "main"]);
+      await git(dir, ["config", "user.name", "Test User"]);
+      await git(dir, ["config", "user.email", "test@example.com"]);
 
       // 1. Unborn repo: create file, stage, then unstage without HEAD.
       await mkdir(join(dir, "apps/web/src/pricing"), { recursive: true });
