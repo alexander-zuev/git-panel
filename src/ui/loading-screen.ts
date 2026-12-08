@@ -61,17 +61,6 @@ export const LOADING_ENTRIES: ReadonlyArray<LoadingEntry> = [
   },
 ];
 
-export const ROSETTE_EMBLEM_SVG = `<svg viewBox="0 0 100 100" fill="none" aria-hidden="true">
-  <g transform="translate(50 50)" stroke="currentColor" stroke-width="5.4" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M -14.91 -25.82 A 16 16 0 1 1 13.86 -12 L 3.46 6"/>
-    <path d="M -14.91 -25.82 A 16 16 0 1 1 13.86 -12 L 3.46 6" transform="rotate(60)"/>
-    <path d="M -14.91 -25.82 A 16 16 0 1 1 13.86 -12 L 3.46 6" transform="rotate(120)"/>
-    <path d="M -14.91 -25.82 A 16 16 0 1 1 13.86 -12 L 3.46 6" transform="rotate(180)"/>
-    <path d="M -14.91 -25.82 A 16 16 0 1 1 13.86 -12 L 3.46 6" transform="rotate(240)"/>
-    <path d="M -14.91 -25.82 A 16 16 0 1 1 13.86 -12 L 3.46 6" transform="rotate(300)"/>
-  </g>
-</svg>`;
-
 export function pickRandomLoadingEntry(previous?: LoadingEntry | null): LoadingEntry {
   const pool =
     previous && LOADING_ENTRIES.length > 1
@@ -86,11 +75,6 @@ export function renderLoadingScreen(entry: LoadingEntry, label?: string): HTMLEl
   wrap.className = "loading-screen";
   wrap.setAttribute("role", "status");
   wrap.setAttribute("aria-live", "polite");
-
-  const emblem = document.createElement("div");
-  emblem.className = "loading-emblem";
-  emblem.innerHTML = ROSETTE_EMBLEM_SVG;
-  wrap.appendChild(emblem);
 
   if (entry.kind === "quote") {
     const figure = document.createElement("figure");
