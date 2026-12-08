@@ -7,7 +7,6 @@
 
 :root {
   color-scheme: light dark;
-  interpolate-size: allow-keywords;
   scrollbar-gutter: stable;
   text-wrap: pretty;
   overflow-wrap: break-word;
@@ -53,7 +52,7 @@
 
   --radius-s: 4px;
   --radius-m: 6px;
-  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --sidebar-width: 340px;
 }
 
@@ -288,12 +287,28 @@ button,
   border: 1px solid var(--border);
   border-radius: var(--radius-m);
   box-shadow: 0 18px 48px oklch(0 0 none / 0.65);
+  transform-origin: top center;
 }
 
 .repo-popover[popover]:popover-open {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .repo-popover[popover]:popover-open {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+    transition:
+      opacity 140ms var(--ease-out),
+      transform 140ms var(--ease-out);
+
+    @starting-style {
+      opacity: 0;
+      transform: scale(0.97) translateY(-4px);
+    }
+  }
 }
 
 @supports (position-area: block-end) {
@@ -357,7 +372,7 @@ button,
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .repo-option:hover {
+  .repo-option:not([data-selected="true"]):hover {
     background: var(--bg-hover);
   }
 }
@@ -499,6 +514,13 @@ button,
   color: var(--text-primary);
 }
 
+@media (hover: hover) and (pointer: fine) {
+  .narrow-tab-btn:not([aria-selected="true"]):hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+}
+
 /* Main Workspace: Wide Mode Default = Zed Two-Pane Layout */
 .workspace {
   flex: 1;
@@ -525,6 +547,7 @@ button,
   border-inline-start: 1px solid var(--border);
   cursor: col-resize;
   touch-action: none;
+  transition: background-color 120ms ease, border-color 120ms ease;
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -651,15 +674,28 @@ button,
   }
 }
 
-.btn:not(:disabled):active,
-.icon-btn:not(:disabled):active {
-  transform: scale(0.97);
+.btn,
+.icon-btn {
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
 }
 
 @media (prefers-reduced-motion: no-preference) {
   .btn,
   .icon-btn {
-    transition: transform 120ms var(--ease-out), background-color 120ms var(--ease-out);
+    transition:
+      transform 140ms var(--ease-out),
+      background-color 120ms ease,
+      color 120ms ease,
+      border-color 120ms ease;
+  }
+
+  .btn:not(:disabled):active,
+  .icon-btn:not(:disabled):active {
+    transform: scale(0.97);
+  }
+
+  .split-btn > .btn:not(:disabled):active {
+    transform: none;
   }
 }
 
@@ -819,11 +855,40 @@ button,
   border: 1px solid var(--border);
   border-radius: var(--radius-m);
   box-shadow: 0 16px 40px oklch(0 0 none / 0.6);
+  transform-origin: top left;
 }
 
 .context-menu {
   position: fixed;
   z-index: 40;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .menu-popover[popover]:popover-open {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+    transition:
+      opacity 140ms var(--ease-out),
+      transform 140ms var(--ease-out);
+
+    @starting-style {
+      opacity: 0;
+      transform: scale(0.97) translateY(-4px);
+    }
+  }
+
+  .context-menu {
+    opacity: 1;
+    transform: scale(1);
+    transition:
+      opacity 120ms var(--ease-out),
+      transform 120ms var(--ease-out);
+
+    @starting-style {
+      opacity: 0;
+      transform: scale(0.96);
+    }
+  }
 }
 
 @supports (position-area: block-end) {
@@ -1145,6 +1210,12 @@ button,
   border-radius: 1px;
 }
 
+@media (hover: hover) and (pointer: fine) {
+  .stage-checkbox:not(:disabled):not(:checked):not(:indeterminate):hover {
+    border-color: var(--text-secondary);
+  }
+}
+
 /* Zed Bottom Branch + Commit Box */
 .commit-footer {
   flex: none;
@@ -1283,7 +1354,7 @@ button,
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .diff-tab:hover {
+  .diff-tab:not([aria-selected="true"]):hover {
     color: var(--text-primary);
     background: color-mix(in oklch, var(--text-primary) 5%, transparent);
   }
@@ -1422,8 +1493,26 @@ button,
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .diff-card-header:not([data-confirming="true"]):not(:hover):not(:focus-within) .diff-card-actions {
-    display: none;
+  .diff-card-header .diff-card-actions {
+    position: absolute;
+    inset-block: 0;
+    inset-inline-end: 0;
+    padding-inline: 18px 10px;
+    background: linear-gradient(
+      90deg,
+      color-mix(in oklch, var(--bg-sticky) 0%, transparent) 0%,
+      var(--bg-sticky) 14px
+    );
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 120ms ease;
+  }
+
+  .diff-card-header:hover .diff-card-actions,
+  .diff-card-header:focus-within .diff-card-actions,
+  .diff-card-header[data-confirming="true"] .diff-card-actions {
+    opacity: 1;
+    pointer-events: auto;
   }
 }
 
