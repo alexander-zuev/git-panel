@@ -47,6 +47,18 @@
   --diff-del-gutter: color-mix(in oklch, var(--removed) 18%, transparent);
   --diff-hunk-bg: color-mix(in oklch, var(--accent) 9%, transparent);
 
+  /* Zed One Light / One Dark aligned syntax palette */
+  --syn-comment: light-dark(oklch(0.56 0.01 260), oklch(0.58 0.014 255));
+  --syn-keyword: light-dark(oklch(0.49 0.19 305), oklch(0.74 0.14 308));
+  --syn-function: light-dark(oklch(0.47 0.17 252), oklch(0.75 0.12 246));
+  --syn-type: light-dark(oklch(0.54 0.15 72), oklch(0.81 0.12 85));
+  --syn-string: light-dark(oklch(0.46 0.15 145), oklch(0.77 0.12 138));
+  --syn-number: light-dark(oklch(0.52 0.16 48), oklch(0.77 0.13 56));
+  --syn-property: light-dark(oklch(0.5 0.17 22), oklch(0.74 0.13 20));
+  --syn-tag: light-dark(oklch(0.48 0.17 22), oklch(0.74 0.13 18));
+  --syn-operator: light-dark(oklch(0.46 0.12 212), oklch(0.76 0.1 205));
+  --syn-punctuation: light-dark(oklch(0.44 0.015 260), oklch(0.72 0.015 255));
+
   --font-ui: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif);
   --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
 
@@ -1627,6 +1639,14 @@ button,
 .word-del {
   background: var(--diff-del-word);
   border-radius: 2px;
+}
+
+.tok-italic {
+  font-style: italic;
+}
+
+.tok-bold {
+  font-weight: 600;
 }
 
 .diff-table-split {

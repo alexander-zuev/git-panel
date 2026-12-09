@@ -1,5 +1,10 @@
 import type { DiffHunk, DiffLine, DiffScope, DiffStyle, FileDiff } from "../domain/git-types.ts";
 import {
+  highlightHunkSides,
+  mergeSyntaxWithWordDiff,
+  type SyntaxSpan,
+} from "../domain/syntax-highlight.ts";
+import {
   computeInlineWordDiff,
   pairChangedLines,
   type InlineSegment,
@@ -84,6 +89,7 @@ function el<K extends keyof HTMLElementTagNameMap>(
 type EnrichedLine = {
   readonly line: DiffLine;
   readonly segments: ReadonlyArray<InlineSegment> | null;
+  readonly syntax: ReadonlyArray<SyntaxSpan> | null;
 };
 
 type SplitPair = {
@@ -98,21 +104,23 @@ type EnrichedHunk = {
 
 const enrichedHunkCache = new WeakMap<DiffHunk, EnrichedHunk>();
 
-function getEnrichedHunk(hunk: DiffHunk): EnrichedHunk {
+function getEnrichedHunk(hunk: DiffHunk, filePath: string): EnrichedHunk {
   const cached = enrichedHunkCache.get(hunk);
   if (cached) {
     return cached;
   }
-  const computed = enrichHunkLines(hunk.lines);
+  const computed = enrichHunkLines(hunk.lines, filePath);
   enrichedHunkCache.set(hunk, computed);
   return computed;
 }
 
 /**
  * Pairs adjacent deletion and addition blocks using similarity-based monotonic
- * alignment (never pairing unrelated lines by index or splitting on `\ No newline`).
+ * alignment (never pairing unrelated lines by index or splitting on `\ No newline`)
+ * and attaches dual-side syntax highlight tokens.
  */
-export function enrichHunkLines(lines: ReadonlyArray<DiffLine>): EnrichedHunk {
+export function enrichHunkLines(lines: ReadonlyArray<DiffLine>, filePath = ""): EnrichedHunk {
+  const syntaxByIndex = filePath ? highlightHunkSides(lines, filePath) : new Map<number, ReadonlyArray<SyntaxSpan>>();
   const unified: EnrichedLine[] = [];
   const split: SplitPair[] = [];
   let i = 0;
@@ -125,7 +133,11 @@ export function enrichHunkLines(lines: ReadonlyArray<DiffLine>): EnrichedHunk {
     }
 
     if (line.kind === "context" || line.kind === "meta") {
-      const entry: EnrichedLine = { line, segments: null };
+      const entry: EnrichedLine = {
+        line,
+        segments: null,
+        syntax: syntaxByIndex.get(i) ?? null,
+      };
       unified.push(entry);
       split.push({ left: entry, right: entry });
       i += 1;
@@ -133,12 +145,12 @@ export function enrichHunkLines(lines: ReadonlyArray<DiffLine>): EnrichedHunk {
     }
 
     if (line.kind === "del") {
-      const dels: DiffLine[] = [];
+      const dels: Array<{ readonly line: DiffLine; readonly index: number }> = [];
       const delMetas: DiffLine[] = [];
       while (i < lines.length && lines[i]?.kind === "del") {
         const cur = lines[i];
         if (cur) {
-          dels.push(cur);
+          dels.push({ line: cur, index: i });
         }
         i += 1;
       }
@@ -150,12 +162,12 @@ export function enrichHunkLines(lines: ReadonlyArray<DiffLine>): EnrichedHunk {
         }
         i += 1;
       }
-      const adds: DiffLine[] = [];
+      const adds: Array<{ readonly line: DiffLine; readonly index: number }> = [];
       const addMetas: DiffLine[] = [];
       while (i < lines.length && lines[i]?.kind === "add") {
         const cur = lines[i];
         if (cur) {
-          adds.push(cur);
+          adds.push({ line: cur, index: i });
         }
         i += 1;
       }
@@ -168,15 +180,15 @@ export function enrichHunkLines(lines: ReadonlyArray<DiffLine>): EnrichedHunk {
       }
 
       const matches = pairChangedLines(
-        dels.map((d) => d.text),
-        adds.map((a) => a.text),
+        dels.map((d) => d.line.text),
+        adds.map((a) => a.line.text),
       );
       const delSegMap = new Map<number, ReadonlyArray<InlineSegment>>();
       const addSegMap = new Map<number, ReadonlyArray<InlineSegment>>();
 
       for (const m of matches) {
-        const dLine = dels[m.delIndex];
-        const aLine = adds[m.addIndex];
+        const dLine = dels[m.delIndex]?.line;
+        const aLine = adds[m.addIndex]?.line;
         if (!dLine || !aLine) {
           continue;
         }
@@ -185,26 +197,28 @@ export function enrichHunkLines(lines: ReadonlyArray<DiffLine>): EnrichedHunk {
         addSegMap.set(m.addIndex, pair.addSegments);
       }
 
-      const delEnriched: EnrichedLine[] = dels.map((dLine, idx) => ({
-        line: dLine,
+      const delEnriched: EnrichedLine[] = dels.map((d, idx) => ({
+        line: d.line,
         segments: delSegMap.get(idx) ?? null,
+        syntax: syntaxByIndex.get(d.index) ?? null,
       }));
-      const addEnriched: EnrichedLine[] = adds.map((aLine, idx) => ({
-        line: aLine,
+      const addEnriched: EnrichedLine[] = adds.map((a, idx) => ({
+        line: a.line,
         segments: addSegMap.get(idx) ?? null,
+        syntax: syntaxByIndex.get(a.index) ?? null,
       }));
 
       for (const d of delEnriched) {
         unified.push(d);
       }
       for (const m of delMetas) {
-        unified.push({ line: m, segments: null });
+        unified.push({ line: m, segments: null, syntax: null });
       }
       for (const a of addEnriched) {
         unified.push(a);
       }
       for (const m of addMetas) {
-        unified.push({ line: m, segments: null });
+        unified.push({ line: m, segments: null, syntax: null });
       }
 
       // Align split rows on matched line anchors so unrelated insertions sit cleanly across empty cells.
@@ -247,15 +261,19 @@ export function enrichHunkLines(lines: ReadonlyArray<DiffLine>): EnrichedHunk {
         const dm = delMetas[k];
         const am = addMetas[k];
         split.push({
-          left: dm ? { line: dm, segments: null } : null,
-          right: am ? { line: am, segments: null } : null,
+          left: dm ? { line: dm, segments: null, syntax: null } : null,
+          right: am ? { line: am, segments: null, syntax: null } : null,
         });
       }
       continue;
     }
 
     if (line.kind === "add") {
-      const entry: EnrichedLine = { line, segments: null };
+      const entry: EnrichedLine = {
+        line,
+        segments: null,
+        syntax: syntaxByIndex.get(i) ?? null,
+      };
       unified.push(entry);
       split.push({ left: null, right: entry });
       i += 1;
@@ -265,29 +283,61 @@ export function enrichHunkLines(lines: ReadonlyArray<DiffLine>): EnrichedHunk {
   return { unified, split };
 }
 
+function appendTokenNode(
+  parent: HTMLElement,
+  text: string,
+  color: string | null,
+  italic: boolean,
+  bold: boolean,
+): void {
+  if (!color && !italic && !bold) {
+    parent.appendChild(document.createTextNode(text));
+    return;
+  }
+  const span = document.createElement("span");
+  if (color) {
+    span.style.color = color;
+  }
+  if (italic) {
+    span.classList.add("tok-italic");
+  }
+  if (bold) {
+    span.classList.add("tok-bold");
+  }
+  span.textContent = text;
+  parent.appendChild(span);
+}
+
 function appendHighlightedText(
   cell: HTMLElement,
   entry: EnrichedLine,
-  wordClass: "word-add" | "word-del",
+  wordClass: "word-add" | "word-del" | null,
 ): void {
-  if (!entry.segments) {
-    cell.textContent = entry.line.text;
+  const composed = mergeSyntaxWithWordDiff(entry.syntax, entry.segments, entry.line.text);
+  if (composed.length === 0) {
     return;
   }
-  for (const seg of entry.segments) {
-    if (seg.changed) {
-      cell.appendChild(el("span", wordClass, seg.text));
+
+  let activeWordWrap: HTMLElement | null = null;
+  for (const seg of composed) {
+    if (seg.changed && wordClass) {
+      if (!activeWordWrap) {
+        activeWordWrap = el("span", wordClass);
+        cell.appendChild(activeWordWrap);
+      }
+      appendTokenNode(activeWordWrap, seg.text, seg.color, seg.italic, seg.bold);
     } else {
-      cell.appendChild(document.createTextNode(seg.text));
+      activeWordWrap = null;
+      appendTokenNode(cell, seg.text, seg.color, seg.italic, seg.bold);
     }
   }
 }
 
-function renderUnifiedTable(hunk: DiffHunk): HTMLElement {
+function renderUnifiedTable(hunk: DiffHunk, filePath: string): HTMLElement {
   const wrap = el("div", "diff-table-wrap");
   const table = el("table", "diff-table");
   const tbody = document.createElement("tbody");
-  const { unified } = getEnrichedHunk(hunk);
+  const { unified } = getEnrichedHunk(hunk, filePath);
 
   for (const entry of unified) {
     const { line } = entry;
@@ -303,6 +353,8 @@ function renderUnifiedTable(hunk: DiffHunk): HTMLElement {
       appendHighlightedText(codeTd, entry, "word-add");
     } else if (line.kind === "del") {
       appendHighlightedText(codeTd, entry, "word-del");
+    } else if (line.kind === "context") {
+      appendHighlightedText(codeTd, entry, null);
     } else {
       codeTd.textContent = line.text;
     }
@@ -316,7 +368,7 @@ function renderUnifiedTable(hunk: DiffHunk): HTMLElement {
   return wrap;
 }
 
-function renderSplitTable(hunk: DiffHunk): HTMLElement {
+function renderSplitTable(hunk: DiffHunk, filePath: string): HTMLElement {
   const wrap = el("div", "diff-table-wrap");
   const table = el("table", "diff-table diff-table-split");
   const colgroup = document.createElement("colgroup");
@@ -329,7 +381,7 @@ function renderSplitTable(hunk: DiffHunk): HTMLElement {
   table.appendChild(colgroup);
 
   const tbody = document.createElement("tbody");
-  const { split } = getEnrichedHunk(hunk);
+  const { split } = getEnrichedHunk(hunk, filePath);
 
   for (const pair of split) {
     const tr = document.createElement("tr");
@@ -345,6 +397,8 @@ function renderSplitTable(hunk: DiffHunk): HTMLElement {
       const code = el("td", `diff-code ${cls}`);
       if (pair.left.line.kind === "del") {
         appendHighlightedText(code, pair.left, "word-del");
+      } else if (pair.left.line.kind === "context") {
+        appendHighlightedText(code, pair.left, null);
       } else {
         code.textContent = pair.left.line.text;
       }
@@ -368,6 +422,8 @@ function renderSplitTable(hunk: DiffHunk): HTMLElement {
       const code = el("td", `diff-code ${cls}`);
       if (pair.right.line.kind === "add") {
         appendHighlightedText(code, pair.right, "word-add");
+      } else if (pair.right.line.kind === "context") {
+        appendHighlightedText(code, pair.right, null);
       } else {
         code.textContent = pair.right.line.text;
       }
@@ -730,7 +786,9 @@ export function populateDiffCardBody(
 
     body.appendChild(hunkHeader);
     body.appendChild(
-      state.diffStyle === "split" ? renderSplitTable(hunk) : renderUnifiedTable(hunk),
+      state.diffStyle === "split"
+        ? renderSplitTable(hunk, diff.path)
+        : renderUnifiedTable(hunk, diff.path),
     );
   }
 
