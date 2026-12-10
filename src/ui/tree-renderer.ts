@@ -19,13 +19,11 @@ export type TreeRenderState = {
   readonly groupBy: GroupByMode;
   readonly diffStyle: DiffStyle;
   readonly scope: DiffScope;
-  readonly filterQuery: string;
   readonly activeKey: string | null;
   readonly collapsedSections: ReadonlySet<string>;
   readonly collapsedDirs: ReadonlySet<string>;
   readonly folderRenderLimits: ReadonlyMap<string, number>;
   readonly busy: boolean;
-  readonly canUpdateContext: boolean;
   readonly confirmRestoreAll: boolean;
   readonly commitMessage: string;
   readonly amendMode: boolean;
@@ -36,7 +34,6 @@ export type TreeCallbacks = {
   readonly onChangeView: (view: ViewMode) => void;
   readonly onChangeGroupBy: (groupBy: GroupByMode) => void;
   readonly onChangeDiffStyle: (style: DiffStyle) => void;
-  readonly onChangeFilter: (query: string) => void;
   readonly onFocusDiff: () => void;
   readonly onToggleSection: (sectionId: SectionId) => void;
   readonly onToggleFolder: (folderId: string) => void;
@@ -49,7 +46,6 @@ export type TreeCallbacks = {
   readonly onUnstagePaths: (paths: ReadonlyArray<string>) => void;
   readonly onRestoreAll: () => void;
   readonly onToggleConfirmRestoreAll: (armed: boolean) => void;
-  readonly onSendContextToAgent: () => void;
   readonly onChangeCommitMessage: (value: string) => void;
   readonly onToggleAmendMode: (amend: boolean) => void;
   readonly onCommit: (stageAllTracked: boolean) => void;
@@ -116,8 +112,8 @@ function buildDiffStatsEl(added: number, removed: number, binary: boolean): HTML
     return wrap;
   }
   if (added > 0 || removed > 0) {
-    wrap.appendChild(createEl("span", "stat-add", `+${added}`));
-    wrap.appendChild(createEl("span", "stat-del", `-${removed}`));
+    wrap.appendChild(createEl("span", "stat-add", `+${added.toLocaleString()}`));
+    wrap.appendChild(createEl("span", "stat-del", `-${removed.toLocaleString()}`));
   }
   return wrap;
 }
@@ -282,7 +278,15 @@ function renderFileNode(
   row.style.setProperty("--indent-level", String(Math.min(depth, 5)));
 
   const renameSuffix = item.origPath ? ` (from ${item.origPath})` : "";
-  row.title = `${item.path}${renameSuffix} [${item.kind}] — Click to open diff, Cmd/Ctrl+click for new tab`;
+  const clickHint =
+    state.scope === "branch"
+      ? "Click to jump in branch diff"
+      : item.section === "staged"
+        ? "Click to open in Staged Changes"
+        : item.section === "unstaged"
+          ? "Click to open in Unstaged Changes"
+          : "Click to open in Uncommitted Changes";
+  row.title = `${item.path}${renameSuffix} [${item.kind}] — ${clickHint}, Cmd/Ctrl+click for file tab`;
 
   const guides = createGuides(depth);
   if (guides) {
@@ -294,9 +298,18 @@ function renderFileNode(
   row.appendChild(icon);
 
   const labelWrap = createEl("span", "file-label-wrap");
-  labelWrap.appendChild(createEl("span", "file-name", item.fileName));
+  const isDeleted = item.kind === "deleted";
+  labelWrap.appendChild(
+    createEl("span", isDeleted ? "file-name file-name-deleted" : "file-name", item.fileName),
+  );
   if (state.view === "list" && item.dirPath) {
-    labelWrap.appendChild(createEl("span", "file-dir-hint", item.dirPath));
+    labelWrap.appendChild(
+      createEl(
+        "span",
+        isDeleted ? "file-dir-hint file-name-deleted" : "file-dir-hint",
+        item.dirPath,
+      ),
+    );
   }
   row.appendChild(labelWrap);
 
@@ -427,34 +440,17 @@ export function renderChangesHeader(
   state: TreeRenderState,
   callbacks: TreeCallbacks,
 ): void {
-  const prevFocus = document.activeElement;
-  const wasFilterFocused =
-    prevFocus instanceof HTMLInputElement && prevFocus.classList.contains("filter-input");
-  const filterSelStart = wasFilterFocused ? prevFocus.selectionStart : null;
-
   mount.innerHTML = "";
   const { status } = state;
   const isUncommitted = state.scope === "uncommitted";
 
   const header = createEl("div", "panel-header");
 
-  const headerTop = createEl("div", "panel-header-top");
-  const titleWrap = createEl("div", "panel-title");
-  titleWrap.appendChild(createEl("span", undefined, "Changes"));
-  titleWrap.appendChild(createEl("span", "count-pill", status.totalFiles.toLocaleString()));
-  headerTop.appendChild(titleWrap);
+  // Single Zed control row: `Uncommitted v` + `± View Diff +X -Y` left, `[sliders] [Stage All v]` right.
+  const toolbar = createEl("div", "changes-toolbar");
+  const leftGroup = createEl("div", "changes-toolbar-left");
+  const rightGroup = createEl("div", "changes-toolbar-right");
 
-  if (state.canUpdateContext && status.totalFiles > 0) {
-    const attachBtn = createEl("button", "btn btn-ghost", "Attach");
-    attachBtn.type = "button";
-    attachBtn.title = "Attach current diff summary to your next chat message";
-    attachBtn.addEventListener("click", () => callbacks.onSendContextToAgent());
-    headerTop.appendChild(attachBtn);
-  }
-  header.appendChild(headerTop);
-
-  // Scope row (Zed: `Uncommitted v` + `± View Diff +1,040 -725`)
-  const scopeRow = createEl("div", "scope-row");
   const scopeSelect = createEl("select", "scope-select");
   scopeSelect.setAttribute("aria-label", "Diff scope");
 
@@ -480,7 +476,7 @@ export function renderChangesHeader(
       callbacks.onChangeScope("branch", val.slice("branch:".length));
     }
   });
-  scopeRow.appendChild(scopeSelect);
+  leftGroup.appendChild(scopeSelect);
 
   const totalDiffBtn = createEl("button", "total-diff-btn");
   totalDiffBtn.type = "button";
@@ -488,11 +484,7 @@ export function renderChangesHeader(
   totalDiffBtn.appendChild(createEl("span", undefined, "± View Diff"));
   totalDiffBtn.appendChild(buildDiffStatsEl(status.totalAdded, status.totalRemoved, false));
   totalDiffBtn.addEventListener("click", () => callbacks.onFocusDiff());
-  scopeRow.appendChild(totalDiffBtn);
-  header.appendChild(scopeRow);
-
-  // Toolbar row (Sliders popover + Stage All split + quick filter)
-  const toolbar = createEl("div", "toolbar-row");
+  leftGroup.appendChild(totalDiffBtn);
 
   const optionsBtn = createEl("button", "icon-btn");
   optionsBtn.type = "button";
@@ -500,7 +492,7 @@ export function renderChangesHeader(
   optionsBtn.setAttribute("aria-label", "View and grouping options");
   optionsBtn.setAttribute("popovertarget", "view-options-popover");
   optionsBtn.innerHTML = SVG_SLIDERS;
-  toolbar.appendChild(optionsBtn);
+  rightGroup.appendChild(optionsBtn);
 
   const optionsMenu = createEl("div", "menu-popover");
   optionsMenu.id = "view-options-popover";
@@ -549,7 +541,7 @@ export function renderChangesHeader(
     addMenuItem("Expand All Folders", false, () => callbacks.onToggleAllFolders(false));
   }
 
-  toolbar.appendChild(optionsMenu);
+  rightGroup.appendChild(optionsMenu);
 
   if (isUncommitted) {
     const split = createEl("div", "split-btn");
@@ -599,18 +591,11 @@ export function renderChangesHeader(
       true,
     );
 
-    toolbar.appendChild(split);
-    toolbar.appendChild(batchMenu);
+    rightGroup.appendChild(split);
+    rightGroup.appendChild(batchMenu);
   }
 
-  const filterInput = createEl("input", "filter-input");
-  filterInput.type = "search";
-  filterInput.placeholder = "Filter files…";
-  filterInput.value = state.filterQuery;
-  filterInput.setAttribute("aria-label", "Filter changed files");
-  filterInput.addEventListener("input", () => callbacks.onChangeFilter(filterInput.value));
-  toolbar.appendChild(filterInput);
-
+  toolbar.append(leftGroup, rightGroup);
   header.appendChild(toolbar);
 
   if (state.confirmRestoreAll) {
@@ -629,13 +614,6 @@ export function renderChangesHeader(
   }
 
   mount.appendChild(header);
-
-  if (wasFilterFocused) {
-    filterInput.focus();
-    if (filterSelStart !== null) {
-      filterInput.setSelectionRange(filterSelStart, filterSelStart);
-    }
-  }
 }
 
 export function renderChangesTree(

@@ -22,6 +22,9 @@
      even when host CSS variables use translucent alpha colors. */
   --bg-popover: light-dark(oklch(0.985 0 none), oklch(0.19 0.008 260));
   --bg-sticky: light-dark(oklch(0.965 0 none), oklch(0.17 0.008 260));
+  --bg-header-backdrop: light-dark(oklch(0.985 0 none), oklch(0.21 0.012 260));
+  --bg-header: light-dark(oklch(0.955 0 none), oklch(0.245 0.013 260));
+  --bg-header-hover: light-dark(oklch(0.925 0 none), oklch(0.28 0.014 260));
   --bg-hover: color-mix(in oklch, var(--text-primary) 7%, transparent);
   --bg-active: color-mix(in oklch, var(--accent) 20%, transparent);
 
@@ -129,7 +132,6 @@ button,
 
 .repo-bar-slot,
 .banner-slot,
-.narrow-tabs-slot,
 .overlay-slot,
 .panel-header-slot,
 .commit-footer-slot {
@@ -472,48 +474,6 @@ button,
   }
 }
 
-/* Narrow Pane Switcher (hidden in wide mode) */
-.narrow-tabs {
-  display: none;
-  flex: none;
-  align-items: center;
-  gap: 4px;
-  padding-inline: 8px;
-  padding-block: 5px;
-  background: var(--bg-panel);
-  border-block-end: 1px solid var(--border);
-}
-
-.narrow-tab-btn {
-  flex: 1;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  block-size: 26px;
-  padding-inline: 8px;
-  font-size: 12px;
-  font-weight: 500;
-  background: transparent;
-  border: 1px solid transparent;
-  border-radius: var(--radius-s);
-  color: var(--text-secondary);
-  cursor: pointer;
-}
-
-.narrow-tab-btn[aria-selected="true"] {
-  background: var(--bg-elevated);
-  border-color: var(--border);
-  color: var(--text-primary);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .narrow-tab-btn:not([aria-selected="true"]):hover {
-    background: var(--bg-hover);
-    color: var(--text-primary);
-  }
-}
-
 /* Main Workspace: Wide Mode Default = Zed Two-Pane Layout */
 .workspace {
   flex: 1;
@@ -560,12 +520,8 @@ button,
   overflow: clip;
 }
 
-/* Narrow Mode (< 760px): Switcher or Vertical Split inside Side Pane */
+/* Narrow Mode (< 760px): Single Pane with Back Button inside Diff Tab Bar */
 @container shell (width < 760px) {
-  .narrow-tabs {
-    display: flex;
-  }
-
   .pane-resizer {
     display: none;
   }
@@ -579,23 +535,12 @@ button,
     inline-size: 100%;
   }
 
-  .shell[data-narrow-tab="changes"][data-split-narrow="false"] .diff-pane {
+  .shell[data-narrow-tab="changes"] .diff-pane {
     display: none;
   }
 
-  .shell[data-narrow-tab="diff"][data-split-narrow="false"] .changes-pane {
+  .shell[data-narrow-tab="diff"] .changes-pane {
     display: none;
-  }
-
-  .shell[data-split-narrow="true"] .changes-pane {
-    flex: 0 0 44%;
-    order: 1;
-    border-block-end: 1px solid var(--border);
-  }
-
-  .shell[data-split-narrow="true"] .diff-pane {
-    flex: 1;
-    order: 2;
   }
 }
 
@@ -722,24 +667,9 @@ button,
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding-inline: 10px;
-  padding-block: 8px;
+  padding-inline: 8px;
+  padding-block: 6px;
   border-block-end: 1px solid var(--border-subtle);
-}
-
-.panel-header-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.panel-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12.5px;
-  font-weight: 600;
 }
 
 .count-pill {
@@ -757,18 +687,31 @@ button,
   border-radius: var(--radius-s);
 }
 
-.scope-row {
+.changes-toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+
+.changes-toolbar-left,
+.changes-toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-inline-size: 0;
+}
+
+.changes-toolbar-right {
+  margin-inline-start: auto;
 }
 
 .scope-select {
   flex: 0 1 auto;
+  field-sizing: content;
   min-inline-size: 0;
-  max-inline-size: 135px;
+  max-inline-size: 140px;
   block-size: 24px;
   padding-inline: 6px;
   font-size: 11.5px;
@@ -781,7 +724,7 @@ button,
   cursor: pointer;
 }
 
-@media (hover: hover) and (pointer: fine) {
+@media (hover: hover) {
   .scope-select:hover {
     background: var(--bg-hover);
     border-color: var(--border-subtle);
@@ -809,32 +752,11 @@ button,
   white-space: nowrap;
 }
 
-@media (hover: hover) and (pointer: fine) {
+@media (hover: hover) {
   .total-diff-btn:hover {
     background: var(--bg-hover);
     color: var(--text-primary);
   }
-}
-
-.toolbar-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.filter-input {
-  flex: 1;
-  min-inline-size: 0;
-  block-size: 24px;
-  padding-inline: 7px;
-  font-size: 11.5px;
-  background: var(--bg-primary);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-s);
-}
-
-.filter-input::placeholder {
-  color: var(--text-muted);
 }
 
 /* Native Popover Menus & Floating Context Menu */
@@ -1107,6 +1029,11 @@ button,
   color: var(--text-primary);
 }
 
+.file-name-deleted {
+  text-decoration: line-through;
+  color: var(--text-muted);
+}
+
 .file-dir-hint {
   flex: 0 1 auto;
   min-inline-size: 0;
@@ -1325,10 +1252,47 @@ button,
   flex: none;
   display: flex;
   align-items: stretch;
-  overflow-x: auto;
-  scrollbar-width: none;
   background: var(--bg-panel);
   border-block-end: 1px solid var(--border);
+}
+
+.diff-back-btn {
+  display: none;
+  flex: none;
+  align-items: center;
+  gap: 3px;
+  block-size: 31px;
+  padding-inline: 7px 10px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+  background: transparent;
+  border: 0;
+  border-inline-end: 1px solid var(--border);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+@container shell (width < 760px) {
+  .diff-back-btn {
+    display: inline-flex;
+  }
+}
+
+@media (hover: hover) {
+  .diff-back-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+}
+
+.diff-tabs-scroll {
+  flex: 1;
+  min-inline-size: 0;
+  display: flex;
+  align-items: stretch;
+  overflow-x: auto;
+  scrollbar-width: none;
 }
 
 .diff-tab {
@@ -1432,21 +1396,37 @@ button,
 
 /* File Diff Card */
 .diff-card {
-  border-block-end: 1px solid var(--border);
+  padding-block-end: 2px;
 }
 
-.diff-card-header {
+.diff-card-header-wrap {
   position: sticky;
   inset-block-start: 0;
   z-index: 3;
+  padding-inline: 6px;
+  padding-block: 4px;
+  background: var(--bg-header-backdrop);
+}
+
+.diff-card-header {
+  --diff-header-bg: var(--bg-header);
+  position: relative;
   display: flex;
   align-items: center;
   gap: 8px;
-  block-size: 34px;
-  padding-inline: 8px 10px;
+  block-size: 30px;
+  padding-inline: 6px 8px;
   padding-block: 0;
-  background: var(--bg-sticky);
-  border-block-end: 1px solid var(--border-subtle);
+  background: var(--diff-header-bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+@media (hover: hover) {
+  .diff-card-header:hover {
+    --diff-header-bg: var(--bg-header-hover);
+  }
 }
 
 .diff-collapse-btn {
@@ -1464,20 +1444,51 @@ button,
 }
 
 .diff-path-text {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
   min-inline-size: 0;
-  white-space: nowrap;
-  overflow: clip;
-  text-overflow: ellipsis;
+  max-inline-size: 100%;
   font-family: var(--font-mono);
   font-size: 11.5px;
 }
 
-.diff-path-dir {
-  color: var(--text-muted);
+.diff-path-file-btn {
+  flex: 0 1 auto;
+  min-inline-size: 0;
+  padding-inline: 4px;
+  padding-block: 1px;
+  margin-inline-start: -4px;
+  border: 0;
+  border-radius: var(--radius-s);
+  background: transparent;
+  font: inherit;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: clip;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  text-align: start;
+  transition: background-color 110ms ease;
 }
 
-.diff-path-file {
-  font-weight: 600;
+.diff-path-file-btn.kind-deleted {
+  text-decoration: line-through;
+}
+
+@media (hover: hover) {
+  .diff-path-file-btn:hover {
+    background: var(--bg-hover);
+  }
+}
+
+.diff-path-dir {
+  flex: 0 999 auto;
+  min-inline-size: 0;
+  white-space: nowrap;
+  overflow: clip;
+  text-overflow: ellipsis;
+  color: var(--text-muted);
 }
 
 .diff-header-stats {
@@ -1494,27 +1505,15 @@ button,
   gap: 4px;
 }
 
-@media (hover: hover) and (pointer: fine) {
+@media (hover: hover) {
   .diff-card-header .diff-card-actions {
-    position: absolute;
-    inset-block: 0;
-    inset-inline-end: 0;
-    padding-inline: 18px 10px;
-    background: linear-gradient(
-      90deg,
-      color-mix(in oklch, var(--bg-sticky) 0%, transparent) 0%,
-      var(--bg-sticky) 14px
-    );
-    opacity: 0;
-    pointer-events: none;
-    transition: opacity 120ms ease;
+    display: none;
   }
 
   .diff-card-header:hover .diff-card-actions,
   .diff-card-header:focus-within .diff-card-actions,
   .diff-card-header[data-confirming="true"] .diff-card-actions {
-    opacity: 1;
-    pointer-events: auto;
+    display: flex;
   }
 }
 
@@ -1522,46 +1521,62 @@ button,
   display: none;
 }
 
-/* Hunk Block & Word-Level Highlights */
-.hunk-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding-inline: 12px;
-  padding-block: 4px;
-  background: var(--diff-hunk-bg);
-  border-block: 1px solid var(--border-subtle);
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--text-secondary);
+/* Excerpt Hunks & Hover Controls (Zed style: 1px excerpt divider, no @@ banners) */
+.diff-hunk {
+  position: relative;
 }
 
-.hunk-header[data-focused-hunk="true"] {
-  background: color-mix(in oklch, var(--accent) 20%, transparent);
-  color: var(--text-primary);
+.diff-hunk + .diff-hunk {
+  border-block-start: 1px solid var(--border);
 }
 
-.hunk-range {
-  white-space: nowrap;
-  overflow: clip;
-  text-overflow: ellipsis;
+.diff-hunk[data-focused-hunk="true"] {
+  box-shadow: inset 0 1px 0 color-mix(in oklch, var(--accent) 65%, transparent);
 }
 
-.hunk-actions {
-  flex: none;
+.hunk-floating-actions {
+  position: absolute;
+  inset-block-start: 3px;
+  inset-inline-end: 8px;
+  z-index: 2;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
+  padding: 2px;
+  background: var(--bg-popover);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+  box-shadow: 0 2px 10px oklch(0 0 none / 0.28);
+}
+
+.hunk-action-btn {
+  block-size: 20px;
+  padding-inline: 6px;
+  font-size: 11px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .diff-hunk .hunk-floating-actions {
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 110ms ease;
+  }
+
+  .diff-hunk:hover .hunk-floating-actions,
+  .diff-hunk:focus-within .hunk-floating-actions,
+  .diff-hunk[data-confirming="true"] .hunk-floating-actions {
+    opacity: 1;
+    pointer-events: auto;
+  }
 }
 
 .diff-table-wrap {
-  overflow-x: auto;
-  overscroll-behavior-x: contain;
+  overflow-x: clip;
 }
 
 .diff-table {
   inline-size: 100%;
+  table-layout: fixed;
   border-collapse: collapse;
   font-family: var(--font-mono);
   font-size: 12px;
@@ -1575,9 +1590,9 @@ button,
 }
 
 .diff-ln {
-  inline-size: 42px;
-  min-inline-size: 42px;
-  padding-inline: 6px;
+  inline-size: 48px;
+  min-inline-size: 48px;
+  padding: 0;
   text-align: end;
   color: var(--text-muted);
   user-select: none;
@@ -1586,44 +1601,71 @@ button,
   border-inline-end: 1px solid var(--border-subtle);
 }
 
-.diff-sign {
-  inline-size: 18px;
-  min-inline-size: 18px;
-  text-align: center;
-  user-select: none;
-  -webkit-user-select: none;
-  color: var(--text-muted);
+.diff-ln-text,
+.diff-ln-btn {
+  display: block;
+  inline-size: 100%;
+  padding-inline: 10px 8px;
+  padding-block: 0;
+  color: inherit;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  text-align: end;
+}
+
+.diff-ln-btn {
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.diff-ln-btn:focus-visible {
+  outline-offset: -1px;
+}
+
+@media (hover: hover) {
+  .diff-ln:hover,
+  .diff-row-add .diff-ln:hover,
+  .diff-ln.diff-row-add:hover,
+  .diff-ln:hover .diff-ln-btn,
+  .diff-ln-btn:hover {
+    color: var(--text-primary);
+  }
+
+  .diff-ln:has(.diff-ln-btn):hover {
+    background: var(--bg-hover);
+  }
+}
+
+.diff-ln.diff-bar-added {
+  box-shadow: inset 3px 0 0 var(--added);
+}
+
+.diff-ln.diff-bar-modified {
+  box-shadow: inset 3px 0 0 var(--modified);
+}
+
+.diff-ln.diff-bar-deleted {
+  box-shadow: inset 3px 0 0 var(--removed);
 }
 
 .diff-code {
-  padding-inline: 6px 12px;
-  white-space: pre;
+  padding-inline: 10px 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .diff-row-add {
   background: var(--diff-add-bg);
 }
 
-.diff-row-add .diff-ln {
-  background: var(--diff-add-gutter);
-}
-
-.diff-row-add .diff-sign {
+.diff-row-add .diff-ln,
+.diff-ln.diff-row-add {
   color: var(--added);
-  font-weight: 700;
 }
 
 .diff-row-del {
   background: var(--diff-del-bg);
-}
-
-.diff-row-del .diff-ln {
-  background: var(--diff-del-gutter);
-}
-
-.diff-row-del .diff-sign {
-  color: var(--removed);
-  font-weight: 700;
 }
 
 .diff-row-meta {

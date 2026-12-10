@@ -1,3 +1,4 @@
+import { isDiffTabClosable, type DiffTab } from "../domain/diff-tabs.ts";
 import type { DiffHunk, DiffLine, DiffScope, DiffStyle, FileDiff } from "../domain/git-types.ts";
 import {
   highlightHunkSides,
@@ -10,18 +11,7 @@ import {
   type InlineSegment,
 } from "../domain/word-diff.ts";
 
-export type DiffTab =
-  | { readonly kind: "uncommitted"; readonly id: "uncommitted"; readonly label: "Uncommitted Changes" }
-  | { readonly kind: "unstaged"; readonly id: "unstaged"; readonly label: "Unstaged Changes" }
-  | { readonly kind: "staged"; readonly id: "staged"; readonly label: "Staged Changes" }
-  | { readonly kind: "branch"; readonly id: "branch"; readonly label: string }
-  | {
-      readonly kind: "file";
-      readonly id: string;
-      readonly label: string;
-      readonly path: string;
-      readonly section: "staged" | "unstaged" | "branch";
-    };
+export type { DiffTab };
 
 export type DiffRenderState = {
   readonly tabs: ReadonlyArray<DiffTab>;
@@ -45,13 +35,14 @@ export type DiffRenderState = {
 };
 
 export type DiffCallbacks = {
+  readonly onShowChanges: () => void;
   readonly onSelectTab: (tabId: string) => void;
   readonly onCloseTab: (tabId: string) => void;
   readonly onToggleDiffStyle: (style: DiffStyle) => void;
   readonly onNavigateHunk: (delta: -1 | 1) => void;
   readonly onToggleCardCollapse: (key: string) => void;
   readonly onCollapseAllDiffs: (collapse: boolean) => void;
-  readonly onOpenFile: (path: string) => void;
+  readonly onOpenFile: (path: string, line?: number) => void;
   readonly onStageAll: () => void;
   readonly onUnstageAll: () => void;
   readonly onStageFile: (path: string) => void;
@@ -70,6 +61,7 @@ const SVG_SPLIT = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" st
 const SVG_UP = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M8 12.5v-9M4.5 7 8 3.5 11.5 7"/></svg>`;
 const SVG_DOWN = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3.5v9M4.5 9 8 12.5 11.5 9"/></svg>`;
 const SVG_BRANCH = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="3.5" r="1.5"/><circle cx="5" cy="12.5" r="1.5"/><circle cx="11.5" cy="6.5" r="1.5"/><path d="M5 5v6M11.5 8c0 2-1.5 3-6.5 3"/></svg>`;
+const SVG_BACK = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3.5 5.5 8 10 12.5"/></svg>`;
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -86,10 +78,13 @@ function el<K extends keyof HTMLElementTagNameMap>(
   return node;
 }
 
+type GutterBarKind = "added" | "modified" | "deleted" | null;
+
 type EnrichedLine = {
   readonly line: DiffLine;
   readonly segments: ReadonlyArray<InlineSegment> | null;
   readonly syntax: ReadonlyArray<SyntaxSpan> | null;
+  readonly gutterBar: GutterBarKind;
 };
 
 type SplitPair = {
@@ -137,6 +132,7 @@ export function enrichHunkLines(lines: ReadonlyArray<DiffLine>, filePath = ""): 
         line,
         segments: null,
         syntax: syntaxByIndex.get(i) ?? null,
+        gutterBar: null,
       };
       unified.push(entry);
       split.push({ left: entry, right: entry });
@@ -197,28 +193,31 @@ export function enrichHunkLines(lines: ReadonlyArray<DiffLine>, filePath = ""): 
         addSegMap.set(m.addIndex, pair.addSegments);
       }
 
+      const blockBar: GutterBarKind = adds.length > 0 ? "modified" : "deleted";
       const delEnriched: EnrichedLine[] = dels.map((d, idx) => ({
         line: d.line,
         segments: delSegMap.get(idx) ?? null,
         syntax: syntaxByIndex.get(d.index) ?? null,
+        gutterBar: blockBar,
       }));
       const addEnriched: EnrichedLine[] = adds.map((a, idx) => ({
         line: a.line,
         segments: addSegMap.get(idx) ?? null,
         syntax: syntaxByIndex.get(a.index) ?? null,
+        gutterBar: blockBar,
       }));
 
       for (const d of delEnriched) {
         unified.push(d);
       }
       for (const m of delMetas) {
-        unified.push({ line: m, segments: null, syntax: null });
+        unified.push({ line: m, segments: null, syntax: null, gutterBar: null });
       }
       for (const a of addEnriched) {
         unified.push(a);
       }
       for (const m of addMetas) {
-        unified.push({ line: m, segments: null, syntax: null });
+        unified.push({ line: m, segments: null, syntax: null, gutterBar: null });
       }
 
       // Align split rows on matched line anchors so unrelated insertions sit cleanly across empty cells.
@@ -261,8 +260,8 @@ export function enrichHunkLines(lines: ReadonlyArray<DiffLine>, filePath = ""): 
         const dm = delMetas[k];
         const am = addMetas[k];
         split.push({
-          left: dm ? { line: dm, segments: null, syntax: null } : null,
-          right: am ? { line: am, segments: null, syntax: null } : null,
+          left: dm ? { line: dm, segments: null, syntax: null, gutterBar: null } : null,
+          right: am ? { line: am, segments: null, syntax: null, gutterBar: null } : null,
         });
       }
       continue;
@@ -273,6 +272,7 @@ export function enrichHunkLines(lines: ReadonlyArray<DiffLine>, filePath = ""): 
         line,
         segments: null,
         syntax: syntaxByIndex.get(i) ?? null,
+        gutterBar: "added",
       };
       unified.push(entry);
       split.push({ left: null, right: entry });
@@ -333,9 +333,43 @@ function appendHighlightedText(
   }
 }
 
-function renderUnifiedTable(hunk: DiffHunk, filePath: string): HTMLElement {
+function buildLineNumberCell(
+  lineNumber: number | null,
+  extraClasses: string,
+  filePath: string,
+  onOpenFile?: (path: string, line?: number) => void,
+): HTMLTableCellElement {
+  const td = el("td", extraClasses ? `diff-ln ${extraClasses}` : "diff-ln");
+  if (lineNumber === null) {
+    return td;
+  }
+  if (!onOpenFile) {
+    td.appendChild(el("span", "diff-ln-text", String(lineNumber)));
+    return td;
+  }
+  const btn = el("button", "diff-ln-btn", String(lineNumber));
+  btn.type = "button";
+  btn.title = `Open ${filePath}:${lineNumber}`;
+  btn.setAttribute("aria-label", `Open ${filePath} at line ${lineNumber}`);
+  btn.addEventListener("click", () => onOpenFile(filePath, lineNumber));
+  td.appendChild(btn);
+  return td;
+}
+
+function renderUnifiedTable(
+  hunk: DiffHunk,
+  filePath: string,
+  onOpenFile: (path: string, line?: number) => void,
+): HTMLElement {
   const wrap = el("div", "diff-table-wrap");
-  const table = el("table", "diff-table");
+  const table = el("table", "diff-table diff-table-unified");
+  const colgroup = document.createElement("colgroup");
+  for (const w of ["48px", "calc(100% - 48px)"]) {
+    const col = document.createElement("col");
+    col.style.inlineSize = w;
+    colgroup.appendChild(col);
+  }
+  table.appendChild(colgroup);
   const tbody = document.createElement("tbody");
   const { unified } = getEnrichedHunk(hunk, filePath);
 
@@ -344,10 +378,11 @@ function renderUnifiedTable(hunk: DiffHunk, filePath: string): HTMLElement {
     const tr = document.createElement("tr");
     tr.className = `diff-row-${line.kind}`;
 
-    const oldTd = el("td", "diff-ln", line.oldLine !== null ? String(line.oldLine) : "");
-    const newTd = el("td", "diff-ln", line.newLine !== null ? String(line.newLine) : "");
-    const sign = line.kind === "add" ? "+" : line.kind === "del" ? "-" : " ";
-    const signTd = el("td", "diff-sign", sign);
+    // Zed unified diff uses one new-file line-number column and leaves deleted lines blank.
+    const barClass = entry.gutterBar ? `diff-bar-${entry.gutterBar}` : "";
+    const shownLine = line.kind === "del" ? null : line.newLine;
+    const lnTd = buildLineNumberCell(shownLine, barClass, filePath, onOpenFile);
+
     const codeTd = el("td", "diff-code");
     if (line.kind === "add") {
       appendHighlightedText(codeTd, entry, "word-add");
@@ -359,7 +394,7 @@ function renderUnifiedTable(hunk: DiffHunk, filePath: string): HTMLElement {
       codeTd.textContent = line.text;
     }
 
-    tr.append(oldTd, newTd, signTd, codeTd);
+    tr.append(lnTd, codeTd);
     tbody.appendChild(tr);
   }
 
@@ -368,11 +403,15 @@ function renderUnifiedTable(hunk: DiffHunk, filePath: string): HTMLElement {
   return wrap;
 }
 
-function renderSplitTable(hunk: DiffHunk, filePath: string): HTMLElement {
+function renderSplitTable(
+  hunk: DiffHunk,
+  filePath: string,
+  onOpenFile: (path: string, line?: number) => void,
+): HTMLElement {
   const wrap = el("div", "diff-table-wrap");
   const table = el("table", "diff-table diff-table-split");
   const colgroup = document.createElement("colgroup");
-  const widths = ["42px", "18px", "calc(50% - 60px)", "42px", "18px", "calc(50% - 60px)"];
+  const widths = ["48px", "calc(50% - 48px)", "48px", "calc(50% - 48px)"];
   for (const w of widths) {
     const col = document.createElement("col");
     col.style.inlineSize = w;
@@ -387,51 +426,50 @@ function renderSplitTable(hunk: DiffHunk, filePath: string): HTMLElement {
     const tr = document.createElement("tr");
 
     if (pair.left) {
-      const cls = pair.left.line.kind === "del" ? "diff-row-del" : "";
-      const ln = el(
-        "td",
-        `diff-ln ${cls}`,
-        pair.left.line.oldLine !== null ? String(pair.left.line.oldLine) : "",
+      const isDel = pair.left.line.kind === "del";
+      const cls = isDel ? "diff-row-del" : "";
+      const barClass = pair.left.gutterBar ? `diff-bar-${pair.left.gutterBar}` : "";
+      const lnClasses = [cls, barClass].filter(Boolean).join(" ");
+      const ln = buildLineNumberCell(
+        isDel ? null : pair.left.line.oldLine,
+        lnClasses,
+        filePath,
+        isDel ? undefined : onOpenFile,
       );
-      const sign = el("td", `diff-sign ${cls}`, pair.left.line.kind === "del" ? "-" : " ");
-      const code = el("td", `diff-code ${cls}`);
-      if (pair.left.line.kind === "del") {
+      const code = el("td", cls ? `diff-code ${cls}` : "diff-code");
+      if (isDel) {
         appendHighlightedText(code, pair.left, "word-del");
       } else if (pair.left.line.kind === "context") {
         appendHighlightedText(code, pair.left, null);
       } else {
         code.textContent = pair.left.line.text;
       }
-      tr.append(ln, sign, code);
+      tr.append(ln, code);
     } else {
       tr.append(
         el("td", "diff-ln diff-cell-empty"),
-        el("td", "diff-sign diff-cell-empty"),
         el("td", "diff-code diff-cell-empty"),
       );
     }
 
     if (pair.right) {
-      const cls = pair.right.line.kind === "add" ? "diff-row-add" : "";
-      const ln = el(
-        "td",
-        `diff-ln diff-split-sep ${cls}`,
-        pair.right.line.newLine !== null ? String(pair.right.line.newLine) : "",
-      );
-      const sign = el("td", `diff-sign ${cls}`, pair.right.line.kind === "add" ? "+" : " ");
-      const code = el("td", `diff-code ${cls}`);
-      if (pair.right.line.kind === "add") {
+      const isAdd = pair.right.line.kind === "add";
+      const cls = isAdd ? "diff-row-add" : "";
+      const barClass = pair.right.gutterBar ? `diff-bar-${pair.right.gutterBar}` : "";
+      const lnClasses = ["diff-split-sep", cls, barClass].filter(Boolean).join(" ");
+      const ln = buildLineNumberCell(pair.right.line.newLine, lnClasses, filePath, onOpenFile);
+      const code = el("td", cls ? `diff-code ${cls}` : "diff-code");
+      if (isAdd) {
         appendHighlightedText(code, pair.right, "word-add");
       } else if (pair.right.line.kind === "context") {
         appendHighlightedText(code, pair.right, null);
       } else {
         code.textContent = pair.right.line.text;
       }
-      tr.append(ln, sign, code);
+      tr.append(ln, code);
     } else {
       tr.append(
         el("td", "diff-ln diff-split-sep diff-cell-empty"),
-        el("td", "diff-sign diff-cell-empty"),
         el("td", "diff-code diff-cell-empty"),
       );
     }
@@ -456,35 +494,68 @@ export function renderDiffPane(
 ): HTMLElement {
   mount.innerHTML = "";
 
-  // 1. Zed Diff Tabs Bar
+  // 1. Zed Diff Tabs Bar (with narrow-only back button to Changes tree)
   const tabBar = el("div", "diff-tab-bar");
-  tabBar.setAttribute("role", "tablist");
 
+  const backBtn = el("button", "diff-back-btn");
+  backBtn.type = "button";
+  backBtn.title = "Back to Changes";
+  backBtn.setAttribute("aria-label", "Back to Changes");
+  const backIcon = el("span", "row-icon");
+  backIcon.innerHTML = SVG_BACK;
+  backBtn.append(backIcon, el("span", undefined, "Changes"));
+  backBtn.addEventListener("click", () => callbacks.onShowChanges());
+  tabBar.appendChild(backBtn);
+
+  const tabList = el("div", "diff-tabs-scroll");
+  tabList.setAttribute("role", "tablist");
+
+  const tabState = { tabs: state.tabs, activeTabId: state.activeTabId };
+  let activeTabBtn: HTMLButtonElement | null = null;
   for (const tab of state.tabs) {
+    const isActive = tab.id === state.activeTabId;
     const btn = el("button", "diff-tab");
     btn.type = "button";
     btn.setAttribute("role", "tab");
-    btn.setAttribute("aria-selected", String(tab.id === state.activeTabId));
+    btn.setAttribute("aria-selected", String(isActive));
+    if (isActive) {
+      activeTabBtn = btn;
+    }
 
     const icon = el("span", "row-icon");
     icon.innerHTML = SVG_BRANCH;
     btn.appendChild(icon);
     btn.appendChild(el("span", undefined, tab.label));
 
-    if (tab.kind === "file") {
+    const closable = isDiffTabClosable(tabState, tab.id);
+    if (closable) {
       const close = el("span", "diff-tab-close", "×");
-      close.title = "Close tab";
+      close.title = `Close ${tab.label}`;
       close.addEventListener("click", (ev) => {
         ev.stopPropagation();
         callbacks.onCloseTab(tab.id);
       });
       btn.appendChild(close);
+
+      btn.addEventListener("mousedown", (ev) => {
+        if (ev.button === 1) {
+          ev.preventDefault();
+        }
+      });
+      btn.addEventListener("auxclick", (ev) => {
+        if (ev.button === 1) {
+          ev.preventDefault();
+          callbacks.onCloseTab(tab.id);
+        }
+      });
     }
 
     btn.addEventListener("click", () => callbacks.onSelectTab(tab.id));
-    tabBar.appendChild(btn);
+    tabList.appendChild(btn);
   }
+  tabBar.appendChild(tabList);
   mount.appendChild(tabBar);
+  activeTabBtn?.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
 
   // 2. Zed Diff Toolbar (Unified/Split, Total Stats, Prev/Next Hunk, Stage/Unstage, Collapse)
   const toolbar = el("div", "diff-toolbar");
@@ -535,17 +606,48 @@ export function renderDiffPane(
   toolbar.appendChild(left);
 
   const right = el("div", "diff-toolbar-right");
-  if (state.scope === "uncommitted") {
-    const stageAllBtn = el("button", "btn btn-ghost", "Stage All");
-    stageAllBtn.type = "button";
-    stageAllBtn.disabled = state.busy || !state.hasUnstaged;
-    stageAllBtn.addEventListener("click", () => callbacks.onStageAll());
-
-    const unstageAllBtn = el("button", "btn btn-ghost", "Unstage All");
-    unstageAllBtn.type = "button";
-    unstageAllBtn.disabled = state.busy || !state.hasStaged;
-    unstageAllBtn.addEventListener("click", () => callbacks.onUnstageAll());
-    right.append(stageAllBtn, unstageAllBtn);
+  const activeTab = state.tabs.find((t) => t.id === state.activeTabId);
+  if (state.scope === "uncommitted" && activeTab) {
+    if (activeTab.kind === "file") {
+      if (activeTab.section === "staged") {
+        const unstageFileBtn = el("button", "btn btn-ghost", "Unstage File");
+        unstageFileBtn.type = "button";
+        unstageFileBtn.disabled = state.busy || state.diffs.length === 0;
+        unstageFileBtn.addEventListener("click", () => callbacks.onUnstageFile(activeTab.path));
+        right.appendChild(unstageFileBtn);
+      } else {
+        const stageFileBtn = el("button", "btn btn-ghost", "Stage File");
+        stageFileBtn.type = "button";
+        stageFileBtn.disabled = state.busy || state.diffs.length === 0;
+        stageFileBtn.addEventListener("click", () => callbacks.onStageFile(activeTab.path));
+        right.appendChild(stageFileBtn);
+      }
+    } else if (activeTab.kind === "staged") {
+      const unstageAllBtn = el("button", "btn btn-ghost", "Unstage All");
+      unstageAllBtn.type = "button";
+      unstageAllBtn.disabled = state.busy || !state.hasStaged;
+      unstageAllBtn.addEventListener("click", () => callbacks.onUnstageAll());
+      right.appendChild(unstageAllBtn);
+    } else if (activeTab.kind === "unstaged") {
+      const stageAllBtn = el("button", "btn btn-ghost", "Stage All");
+      stageAllBtn.type = "button";
+      stageAllBtn.disabled = state.busy || !state.hasUnstaged;
+      stageAllBtn.addEventListener("click", () => callbacks.onStageAll());
+      right.appendChild(stageAllBtn);
+    } else if (activeTab.kind === "uncommitted") {
+      const showUnstage = state.hasStaged && !state.hasUnstaged;
+      const actionBtn = el("button", "btn btn-ghost", showUnstage ? "Unstage All" : "Stage All");
+      actionBtn.type = "button";
+      actionBtn.disabled = state.busy || (showUnstage ? !state.hasStaged : !state.hasUnstaged);
+      actionBtn.addEventListener("click", () => {
+        if (showUnstage) {
+          callbacks.onUnstageAll();
+        } else {
+          callbacks.onStageAll();
+        }
+      });
+      right.appendChild(actionBtn);
+    }
   }
 
   const allCollapsed =
@@ -599,7 +701,8 @@ export function renderDiffPane(
 
     const collapsed = state.collapsedDiffKeys.has(diff.key);
 
-    // Sticky Zed File Header: chevron -> checkbox -> filename + dir -> right-aligned +X -Y -> actions
+    // Sticky Zed File Header: padded backdrop holding a rounded, bordered trigger bar
+    const headerWrap = el("div", "diff-card-header-wrap");
     const header = el("header", "diff-card-header");
     if (state.confirmRestoreKey === diff.key) {
       header.dataset["confirming"] = "true";
@@ -638,20 +741,28 @@ export function renderDiffPane(
     }
 
     const titleArea = el("div", "diff-card-title");
-    titleArea.setAttribute("role", "button");
-    titleArea.setAttribute("aria-expanded", String(!collapsed));
     titleArea.title = diff.origPath ? `${diff.origPath} -> ${diff.path}` : diff.path;
 
     const pathWrap = el("span", "diff-path-text");
     const slashIdx = diff.path.lastIndexOf("/");
-    if (slashIdx !== -1) {
-      pathWrap.appendChild(el("span", `diff-path-file kind-${diff.kind}`, diff.path.slice(slashIdx + 1)));
-      pathWrap.appendChild(el("span", "diff-path-dir", ` ${diff.path.slice(0, slashIdx + 1)}`));
-    } else {
-      pathWrap.appendChild(el("span", `diff-path-file kind-${diff.kind}`, diff.path));
+    const fileName = slashIdx !== -1 ? diff.path.slice(slashIdx + 1) : diff.path;
+    const dirPath = slashIdx !== -1 ? diff.path.slice(0, slashIdx + 1) : "";
+
+    const fileBtn = el("button", `diff-path-file-btn kind-${diff.kind}`, fileName);
+    fileBtn.type = "button";
+    fileBtn.title = `Open ${diff.path}`;
+    fileBtn.setAttribute("aria-label", `Open ${diff.path}`);
+    fileBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      callbacks.onOpenFile(diff.path);
+    });
+    pathWrap.appendChild(fileBtn);
+
+    if (dirPath) {
+      pathWrap.appendChild(el("span", "diff-path-dir", dirPath));
     }
     if (diff.origPath) {
-      pathWrap.appendChild(el("span", "diff-path-dir", ` ← ${diff.origPath}`));
+      pathWrap.appendChild(el("span", "diff-path-dir", `← ${diff.origPath}`));
     }
     titleArea.appendChild(pathWrap);
     titleArea.addEventListener("click", () => callbacks.onToggleCardCollapse(diff.key));
@@ -703,7 +814,8 @@ export function renderDiffPane(
     }
 
     header.appendChild(actions);
-    card.appendChild(header);
+    headerWrap.appendChild(header);
+    card.appendChild(headerWrap);
 
     const body = el("div", "diff-card-body");
     body.dataset["collapsed"] = String(collapsed);
@@ -733,7 +845,7 @@ export function populateDiffCardBody(
   >,
   callbacks: Pick<
     DiffCallbacks,
-    "onStageHunk" | "onRequestDiscardHunk" | "onConfirmDiscardHunk" | "onLoadFullDiff"
+    "onOpenFile" | "onStageHunk" | "onRequestDiscardHunk" | "onConfirmDiscardHunk" | "onLoadFullDiff"
   >,
 ): void {
   body.innerHTML = "";
@@ -745,51 +857,59 @@ export function populateDiffCardBody(
   }
 
   for (const hunk of diff.hunks) {
-    const hunkHeader = el("div", "hunk-header");
-    hunkHeader.dataset["hunkId"] = hunk.id;
-    hunkHeader.dataset["focusedHunk"] = String(state.focusedHunkId === hunk.id);
-    hunkHeader.appendChild(el("span", "hunk-range", hunk.header));
+    const hunkBlock = el("div", "diff-hunk");
+    hunkBlock.dataset["hunkId"] = hunk.id;
+    hunkBlock.dataset["focusedHunk"] = String(state.focusedHunkId === hunk.id);
 
     if (state.scope === "uncommitted" && hunk.patch.length > 0 && diff.kind !== "untracked") {
       const isStaged = diff.section === "staged";
-      const actionsWrap = el("div", "hunk-actions");
-
-      if (!isStaged) {
-        if (state.confirmDiscardHunkId === hunk.id) {
-          const confirmBtn = el("button", "btn btn-danger", "Confirm Discard");
-          confirmBtn.type = "button";
-          confirmBtn.disabled = state.busy;
-          confirmBtn.addEventListener("click", () => callbacks.onConfirmDiscardHunk(hunk.patch));
-
-          const cancelBtn = el("button", "btn btn-ghost", "Cancel");
-          cancelBtn.type = "button";
-          cancelBtn.addEventListener("click", () => callbacks.onRequestDiscardHunk(null));
-          actionsWrap.append(confirmBtn, cancelBtn);
-        } else {
-          const discardBtn = el("button", "btn btn-ghost", "Discard Hunk");
-          discardBtn.type = "button";
-          discardBtn.disabled = state.busy;
-          discardBtn.addEventListener("click", () => callbacks.onRequestDiscardHunk(hunk.id));
-          actionsWrap.appendChild(discardBtn);
-        }
+      const isConfirming = !isStaged && state.confirmDiscardHunkId === hunk.id;
+      if (isConfirming) {
+        hunkBlock.dataset["confirming"] = "true";
       }
 
-      const hunkBtn = el("button", "btn btn-ghost", isStaged ? "Unstage Hunk" : "Stage Hunk");
+      const actionsWrap = el("div", "hunk-floating-actions");
+      const hunkBtn = el("button", "btn btn-ghost hunk-action-btn", isStaged ? "Unstage" : "Stage");
       hunkBtn.type = "button";
+      hunkBtn.title = isStaged ? "Unstage Hunk" : "Stage Hunk";
       hunkBtn.disabled = state.busy;
       hunkBtn.addEventListener("click", () =>
         callbacks.onStageHunk(hunk.patch, isStaged ? "unstage" : "stage"),
       );
       actionsWrap.appendChild(hunkBtn);
-      hunkHeader.appendChild(actionsWrap);
+
+      if (!isStaged) {
+        if (isConfirming) {
+          const confirmBtn = el("button", "btn btn-danger hunk-action-btn", "Confirm");
+          confirmBtn.type = "button";
+          confirmBtn.title = "Confirm Discard Hunk";
+          confirmBtn.disabled = state.busy;
+          confirmBtn.addEventListener("click", () => callbacks.onConfirmDiscardHunk(hunk.patch));
+
+          const cancelBtn = el("button", "btn btn-ghost hunk-action-btn", "Cancel");
+          cancelBtn.type = "button";
+          cancelBtn.disabled = state.busy;
+          cancelBtn.addEventListener("click", () => callbacks.onRequestDiscardHunk(null));
+          actionsWrap.append(confirmBtn, cancelBtn);
+        } else {
+          const restoreBtn = el("button", "btn btn-ghost hunk-action-btn", "Restore");
+          restoreBtn.type = "button";
+          restoreBtn.title = "Restore Hunk";
+          restoreBtn.disabled = state.busy;
+          restoreBtn.addEventListener("click", () => callbacks.onRequestDiscardHunk(hunk.id));
+          actionsWrap.appendChild(restoreBtn);
+        }
+      }
+
+      hunkBlock.appendChild(actionsWrap);
     }
 
-    body.appendChild(hunkHeader);
-    body.appendChild(
+    hunkBlock.appendChild(
       state.diffStyle === "split"
-        ? renderSplitTable(hunk, diff.path)
-        : renderUnifiedTable(hunk, diff.path),
+        ? renderSplitTable(hunk, diff.path, callbacks.onOpenFile)
+        : renderUnifiedTable(hunk, diff.path, callbacks.onOpenFile),
     );
+    body.appendChild(hunkBlock);
   }
 
   if (diff.truncated) {

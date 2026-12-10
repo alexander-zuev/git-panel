@@ -4,6 +4,15 @@ import {
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
 import { z } from "zod";
+import {
+  closeDiffTab,
+  createInitialDiffTabs,
+  openDiffTab,
+  openFileDiffTab,
+  resolveFileClickTab,
+  type DiffTab,
+  type DiffTabState,
+} from "../domain/diff-tabs.ts";
 import { buildSections, flattenVisibleNodes } from "../domain/file-tree.ts";
 import { formatRelativeRecency, groupAndSortRepos } from "../domain/repo-sort.ts";
 import {
@@ -26,7 +35,6 @@ import {
   populateDiffCardBody,
   renderDiffPane,
   type DiffCallbacks,
-  type DiffTab,
 } from "./diff-renderer.ts";
 import { renderLoadingScreen } from "./loading-screen.ts";
 import {
@@ -49,16 +57,11 @@ type ContextMenuState =
   | { readonly kind: "file"; readonly item: SectionFileItem; readonly x: number; readonly y: number }
   | { readonly kind: "folder"; readonly folder: FolderTreeNode; readonly x: number; readonly y: number };
 
-type PinnedFileTab = Extract<DiffTab, { readonly kind: "file" }> & {
-  readonly pinned: boolean;
-};
-
 type ShellDom = {
   readonly root: HTMLElement;
   readonly repoBarSlot: HTMLElement;
   readonly bannerSlot: HTMLElement;
   readonly loadingSlot: HTMLElement;
-  readonly narrowTabsSlot: HTMLElement;
   readonly workspaceEl: HTMLElement;
   readonly diffPaneEl: HTMLElement;
   readonly resizerEl: HTMLElement;
@@ -81,9 +84,7 @@ type ClientState = {
   diffStyle: DiffStyle;
   scope: DiffScope;
   baseBranch: string | null;
-  activeDiffTabId: string;
-  pinnedFileTabs: Array<PinnedFileTab>;
-  filterQuery: string;
+  diffTabState: DiffTabState;
   repoSearchQuery: string;
   showActiveRepos: boolean;
   showInactiveRepos: boolean;
@@ -94,8 +95,8 @@ type ClientState = {
   autoCollapsedInitialized: Set<string>;
   folderRenderLimits: Map<string, number>;
   collapsedDiffKeys: Set<string>;
+  tabScrollPositions: Map<string, number>;
   narrowTab: "changes" | "diff";
-  splitNarrow: boolean;
   sidebarWidthPx: number;
   busy: boolean;
   hydratingRepos: boolean;
@@ -108,7 +109,6 @@ type ClientState = {
   commitDrafts: Record<string, string>;
   amendMode: boolean;
   errorMessage: string | null;
-  canUpdateContext: boolean;
   contextMenu: ContextMenuState | null;
   lastFingerprint: string | null;
 };
@@ -131,9 +131,7 @@ const state: ClientState = {
   diffStyle: DEFAULT_PREFS.diffStyle,
   scope: DEFAULT_PREFS.scope,
   baseBranch: DEFAULT_PREFS.baseBranch,
-  activeDiffTabId: "uncommitted",
-  pinnedFileTabs: [],
-  filterQuery: "",
+  diffTabState: createInitialDiffTabs(DEFAULT_PREFS.scope, DEFAULT_PREFS.baseBranch),
   repoSearchQuery: "",
   showActiveRepos: true,
   showInactiveRepos: false,
@@ -144,8 +142,8 @@ const state: ClientState = {
   autoCollapsedInitialized: new Set(),
   folderRenderLimits: new Map(),
   collapsedDiffKeys: new Set(),
+  tabScrollPositions: new Map(),
   narrowTab: "changes",
-  splitNarrow: false,
   sidebarWidthPx: 340,
   busy: false,
   hydratingRepos: true,
@@ -158,7 +156,6 @@ const state: ClientState = {
   commitDrafts: {},
   amendMode: false,
   errorMessage: null,
-  canUpdateContext: false,
   contextMenu: null,
   lastFingerprint: null,
 };
@@ -168,6 +165,8 @@ let diffScrollEl: HTMLElement | null = null;
 let scrollObserver: IntersectionObserver | null = null;
 let suppressScrollSyncUntil = 0;
 let refreshSeq = 0;
+let fileJumpSeq = 0;
+let pendingScrollItem: SectionFileItem | null = null;
 let draftSaveTimer: number | null = null;
 let refreshOpenRepoPopoverList: (() => void) | null = null;
 
@@ -208,7 +207,7 @@ function applyPrefs(prefs: UiPrefs): void {
   state.collapsedSections = new Set(prefs.collapsedSections);
   state.collapsedDirs = new Set(prefs.collapsedDirs);
   state.commitDrafts = { ...prefs.commitDrafts };
-  state.activeDiffTabId = prefs.scope === "branch" ? "branch" : "uncommitted";
+  state.diffTabState = createInitialDiffTabs(prefs.scope, prefs.baseBranch);
 }
 
 function loadDraftForRepo(repoPath: string | null): void {
@@ -263,9 +262,6 @@ function ensureShellDom(): ShellDom | null {
   const loadingSlot = document.createElement("div");
   loadingSlot.className = "loading-slot";
 
-  const narrowTabsSlot = document.createElement("div");
-  narrowTabsSlot.className = "narrow-tabs-slot";
-
   const workspaceEl = document.createElement("div");
   workspaceEl.className = "workspace";
   workspaceEl.hidden = true;
@@ -300,14 +296,13 @@ function ensureShellDom(): ShellDom | null {
   const overlaySlot = document.createElement("div");
   overlaySlot.className = "overlay-slot";
 
-  root.append(repoBarSlot, bannerSlot, loadingSlot, narrowTabsSlot, workspaceEl, overlaySlot);
+  root.append(repoBarSlot, bannerSlot, loadingSlot, workspaceEl, overlaySlot);
 
   shellDom = {
     root,
     repoBarSlot,
     bannerSlot,
     loadingSlot,
-    narrowTabsSlot,
     workspaceEl,
     diffPaneEl,
     resizerEl,
@@ -320,24 +315,9 @@ function ensureShellDom(): ShellDom | null {
   return shellDom;
 }
 
-function filteredEntries() {
-  if (!state.status) {
-    return [];
-  }
-  const q = state.filterQuery.trim().toLowerCase();
-  if (!q) {
-    return state.status.entries;
-  }
-  return state.status.entries.filter(
-    (entry) =>
-      entry.path.toLowerCase().includes(q) ||
-      (entry.origPath !== null && entry.origPath.toLowerCase().includes(q)),
-  );
-}
-
 function computeSections(): ReadonlyArray<SectionGroup> {
   const effectiveGroupBy: GroupByMode = state.scope === "branch" ? "none" : state.groupBy;
-  const sections = buildSections(filteredEntries(), {
+  const sections = buildSections(state.status?.entries ?? [], {
     groupBy: effectiveGroupBy,
     view: state.view,
   });
@@ -357,16 +337,22 @@ function computeSections(): ReadonlyArray<SectionGroup> {
   return sections;
 }
 
-function buildDiffTabs(): ReadonlyArray<DiffTab> {
-  const baseTabs: DiffTab[] =
-    state.scope === "branch"
-      ? [{ kind: "branch", id: "branch", label: `Branch vs ${state.status?.baseBranch ?? "base"}` }]
-      : [
-          { kind: "uncommitted", id: "uncommitted", label: "Uncommitted Changes" },
-          { kind: "unstaged", id: "unstaged", label: "Unstaged Changes" },
-          { kind: "staged", id: "staged", label: "Staged Changes" },
-        ];
-  return [...baseTabs, ...state.pinnedFileTabs];
+function syncBranchTabLabel(): void {
+  if (state.scope !== "branch") {
+    return;
+  }
+  const expectedLabel = `Branch vs ${state.status?.baseBranch ?? state.baseBranch ?? "base"}`;
+  const hasStale = state.diffTabState.tabs.some(
+    (t) => t.kind === "branch" && t.label !== expectedLabel,
+  );
+  if (hasStale) {
+    state.diffTabState = {
+      ...state.diffTabState,
+      tabs: state.diffTabState.tabs.map((t) =>
+        t.kind === "branch" ? { ...t, label: expectedLabel } : t,
+      ),
+    };
+  }
 }
 
 function filterAndOrderDiffs(
@@ -374,7 +360,7 @@ function filterAndOrderDiffs(
   sections: ReadonlyArray<SectionGroup>,
   tabs: ReadonlyArray<DiffTab>,
 ): ReadonlyArray<FileDiff> {
-  const activeTab = tabs.find((t) => t.id === state.activeDiffTabId) ?? tabs[0];
+  const activeTab = tabs.find((t) => t.id === state.diffTabState.activeTabId) ?? tabs[0];
   if (!activeTab) {
     return diffs;
   }
@@ -439,9 +425,9 @@ function filterAndOrderDiffs(
   return ordered;
 }
 
-function scrollToDiffForItem(item: SectionFileItem): void {
+function scrollToDiffForItem(item: SectionFileItem): boolean {
   if (!diffScrollEl) {
-    return;
+    return false;
   }
   const preferredKey =
     state.scope === "branch"
@@ -461,9 +447,23 @@ function scrollToDiffForItem(item: SectionFileItem): void {
       `.diff-card[data-file-path="${CSS.escape(item.path)}"]`,
     );
   }
-  if (target) {
-    suppressScrollSyncUntil = Date.now() + 600;
-    target.scrollIntoView({ block: "start", behavior: "instant" });
+  if (!target) {
+    return false;
+  }
+  suppressScrollSyncUntil = Date.now() + 600;
+  const scrollRect = diffScrollEl.getBoundingClientRect();
+  const targetRect = target.getBoundingClientRect();
+  diffScrollEl.scrollTop = Math.max(
+    0,
+    diffScrollEl.scrollTop + (targetRect.top - scrollRect.top),
+  );
+  state.tabScrollPositions.set(state.diffTabState.activeTabId, diffScrollEl.scrollTop);
+  return true;
+}
+
+function saveActiveTabScroll(): void {
+  if (diffScrollEl) {
+    state.tabScrollPositions.set(state.diffTabState.activeTabId, diffScrollEl.scrollTop);
   }
 }
 
@@ -471,7 +471,7 @@ function navigateHunk(delta: -1 | 1): void {
   if (!diffScrollEl) {
     return;
   }
-  const hunkEls = [...diffScrollEl.querySelectorAll<HTMLElement>(".hunk-header[data-hunk-id]")];
+  const hunkEls = [...diffScrollEl.querySelectorAll<HTMLElement>(".diff-hunk[data-hunk-id]")];
   if (hunkEls.length === 0) {
     return;
   }
@@ -493,8 +493,13 @@ function navigateHunk(delta: -1 | 1): void {
     h.dataset["focusedHunk"] = String(h === nextEl);
   }
   suppressScrollSyncUntil = Date.now() + 500;
-  // Keyboard/toolbar hunk navigation jumps immediately without animated lag.
-  nextEl.scrollIntoView({ block: "center", behavior: "instant" });
+  // Offset below the sticky file card header so jumped hunks never hide behind it.
+  const scrollRect = diffScrollEl.getBoundingClientRect();
+  const targetRect = nextEl.getBoundingClientRect();
+  diffScrollEl.scrollTop = Math.max(
+    0,
+    diffScrollEl.scrollTop + (targetRect.top - scrollRect.top) - 42,
+  );
 }
 
 function updateActiveRowHighlight(): void {
@@ -552,23 +557,61 @@ function setupScrollSync(scrollContainer: HTMLElement): void {
   }
 }
 
-async function ensureFileDiffLoaded(path: string, section: "staged" | "unstaged" | "branch"): Promise<void> {
-  if (!state.activeRepo) {
+function expectedDiffKeysForPath(
+  path: string,
+  section: "staged" | "unstaged" | "branch" | "all",
+): ReadonlyArray<string> {
+  if (state.scope === "branch" || section === "branch") {
+    return [`branch:${path}`];
+  }
+  const entry = state.status?.entries.find((e) => e.path === path);
+  if (section === "staged") {
+    return !entry || entry.stagedKind !== null ? [`staged:${path}`] : [];
+  }
+  if (section === "unstaged") {
+    return !entry || entry.unstagedKind !== null ? [`unstaged:${path}`] : [];
+  }
+  if (!entry) {
+    return [`staged:${path}`, `unstaged:${path}`];
+  }
+  const keys: string[] = [];
+  if (entry.stagedKind !== null) {
+    keys.push(`staged:${path}`);
+  }
+  if (entry.unstagedKind !== null) {
+    keys.push(`unstaged:${path}`);
+  }
+  return keys;
+}
+
+async function ensureFileDiffLoaded(
+  path: string,
+  section: "staged" | "unstaged" | "branch" | "all",
+): Promise<void> {
+  const repoPath = state.activeRepo;
+  if (!repoPath) {
     return;
   }
-  const expectedKey = `${section}:${path}`;
-  if (state.diffs.some((d) => d.key === expectedKey)) {
+  const expectedKeys = expectedDiffKeysForPath(path, section);
+  if (expectedKeys.length === 0) {
+    return;
+  }
+  const loadedKeys = new Set(state.diffs.map((d) => d.key));
+  if (expectedKeys.every((k) => loadedKeys.has(k))) {
     return;
   }
   try {
     const res = await callTool<ProjectDiffsResponse>("app_get_diff", {
-      repoPath: state.activeRepo,
+      repoPath,
       scope: state.scope,
       baseBranch: state.baseBranch,
       section: state.scope === "branch" ? "branch" : section,
       paths: [path],
       maxLinesPerFile: 400,
     });
+    if (state.activeRepo !== repoPath) {
+      return;
+    }
     if (res.diffs.length > 0) {
       const existingKeys = new Set(state.diffs.map((d) => d.key));
       const additions = res.diffs.filter((d) => !existingKeys.has(d.key));
@@ -593,7 +636,12 @@ async function loadDiffsOnly(repoPath: string): Promise<void> {
       maxLinesPerFile: 400,
       maxFiles: 50,
     });
-    state.diffs = diffRes.diffs;
+    if (state.activeRepo !== repoPath) {
+      return;
+    }
+    const fetchedKeys = new Set(diffRes.diffs.map((d) => d.key));
+    const preserved = state.diffs.filter((d) => !fetchedKeys.has(d.key));
+    state.diffs = preserved.length > 0 ? [...diffRes.diffs, ...preserved] : diffRes.diffs;
     state.totalDiffFiles = diffRes.totalDiffFiles;
     state.omittedFiles = diffRes.omittedFiles;
   } catch (err) {
@@ -601,7 +649,12 @@ async function loadDiffsOnly(repoPath: string): Promise<void> {
     renderBanner();
   } finally {
     state.loadingDiffs = false;
-    renderDiffRegion({ preserveScroll: true });
+    renderDiffRegion({ preserveScroll: pendingScrollItem === null });
+    if (pendingScrollItem) {
+      const target = pendingScrollItem;
+      pendingScrollItem = null;
+      scrollToDiffForItem(target);
+    }
   }
 }
 
@@ -687,8 +740,10 @@ async function refreshRepo(repoPath?: string, silent = false): Promise<void> {
     if (switchingRepo) {
       state.status = null;
       state.diffs = [];
-      state.pinnedFileTabs = [];
-      state.activeDiffTabId = state.scope === "branch" ? "branch" : "uncommitted";
+      state.diffTabState = createInitialDiffTabs(state.scope, state.baseBranch);
+      state.tabScrollPositions.clear();
+      pendingScrollItem = null;
+      fileJumpSeq += 1;
       state.folderRenderLimits.clear();
       state.amendMode = false;
       loadDraftForRepo(target);
@@ -717,6 +772,7 @@ async function refreshRepo(repoPath?: string, silent = false): Promise<void> {
     state.status = status;
     state.activeRepo = status.repoPath;
     state.baseBranch = status.baseBranch;
+    syncBranchTabLabel();
     if (wasUnloaded && state.commitMessage.length === 0) {
       loadDraftForRepo(status.repoPath);
     }
@@ -768,7 +824,13 @@ async function refreshRepo(repoPath?: string, silent = false): Promise<void> {
     if (seq !== refreshSeq) {
       return;
     }
-    state.diffs = diffRes.diffs;
+    if (wasUnloaded && state.diffs.length > 0) {
+      const fetchedKeys = new Set(diffRes.diffs.map((d) => d.key));
+      const preserved = state.diffs.filter((d) => !fetchedKeys.has(d.key));
+      state.diffs = preserved.length > 0 ? [...diffRes.diffs, ...preserved] : diffRes.diffs;
+    } else {
+      state.diffs = diffRes.diffs;
+    }
     state.totalDiffFiles = diffRes.totalDiffFiles;
     state.omittedFiles = diffRes.omittedFiles;
 
@@ -790,7 +852,13 @@ async function refreshRepo(repoPath?: string, silent = false): Promise<void> {
     if (seq === refreshSeq) {
       state.busy = false;
       state.loadingDiffs = false;
-      renderAll({ preserveDiffScroll: !switchingRepo, silent });
+      renderAll({ preserveDiffScroll: !switchingRepo && pendingScrollItem === null, silent });
+      if (pendingScrollItem) {
+        const jumpTarget = pendingScrollItem;
+        if (scrollToDiffForItem(jumpTarget)) {
+          pendingScrollItem = null;
+        }
+      }
     }
   }
 }
@@ -836,7 +904,7 @@ function cycleRepo(delta: -1 | 1): void {
   }
 }
 
-async function openFileInHost(relPath: string): Promise<void> {
+async function openFileInHost(relPath: string, _line?: number): Promise<void> {
   if (!state.activeRepo) {
     return;
   }
@@ -861,52 +929,127 @@ async function openFileInHost(relPath: string): Promise<void> {
   }
 }
 
-function openSingleFileTab(item: SectionFileItem, pin = false): void {
-  const section: "staged" | "unstaged" | "branch" =
-    state.scope === "branch"
-      ? "branch"
-      : item.section === "staged"
-        ? "staged"
-        : "unstaged";
-  const tabId = `file:${section}:${item.path}`;
-  const existingIdx = state.pinnedFileTabs.findIndex((t) => t.id === tabId);
+function openFileInSectionTab(item: SectionFileItem, explicitTab?: DiffTab): void {
+  saveActiveTabScroll();
+  const targetTab =
+    explicitTab ??
+    resolveFileClickTab(state.scope, item, state.status?.baseBranch ?? state.baseBranch);
+  const prevTabId = state.diffTabState.activeTabId;
+  const prevTabs = state.diffTabState.tabs;
+  state.diffTabState = openDiffTab(state.diffTabState, targetTab);
+  const tabChanged =
+    state.diffTabState.activeTabId !== prevTabId || state.diffTabState.tabs !== prevTabs;
 
-  if (existingIdx !== -1) {
-    const existing = state.pinnedFileTabs[existingIdx];
-    if (existing && pin && !existing.pinned) {
-      state.pinnedFileTabs[existingIdx] = { ...existing, pinned: true };
-    }
-  } else {
-    const nextTab: PinnedFileTab = {
-      kind: "file",
-      id: tabId,
-      label: item.fileName,
-      path: item.path,
-      section,
-      pinned: pin,
-    };
-    if (!pin) {
-      // Reuse the single preview tab so clicking through files never clutters the tab bar.
-      const previewIdx = state.pinnedFileTabs.findIndex((t) => !t.pinned);
-      if (previewIdx !== -1) {
-        state.pinnedFileTabs[previewIdx] = nextTab;
-      } else {
-        state.pinnedFileTabs.push(nextTab);
+  state.activeKey = item.key;
+  state.focusedHunkId = null;
+  state.confirmDiscardHunkId = null;
+
+  const diffSection: "staged" | "unstaged" | "branch" | "all" =
+    targetTab.kind === "branch"
+      ? "branch"
+      : targetTab.kind === "staged"
+        ? "staged"
+        : targetTab.kind === "unstaged"
+          ? "unstaged"
+          : item.section === "staged" || item.section === "unstaged"
+            ? item.section
+            : "all";
+
+  const targetKeys =
+    diffSection === "all"
+      ? [`staged:${item.path}`, `unstaged:${item.path}`]
+      : [`${diffSection}:${item.path}`];
+
+  const wasCollapsed = targetKeys.some((k) => state.collapsedDiffKeys.has(k));
+  for (const k of targetKeys) {
+    state.collapsedDiffKeys.delete(k);
+  }
+
+  const isNarrow = (shellDom?.root.clientWidth ?? 0) < 760;
+  if (isNarrow) {
+    setNarrowTab("diff");
+  }
+  updateActiveRowHighlight();
+
+  const jumpSeq = ++fileJumpSeq;
+  const targetRepo = state.activeRepo;
+  const jumpItem: SectionFileItem =
+    diffSection === "staged" || diffSection === "unstaged"
+      ? { ...item, section: diffSection }
+      : item;
+
+  if (!tabChanged && diffScrollEl) {
+    if (wasCollapsed) {
+      const sections = computeSections();
+      const orderedDiffs = filterAndOrderDiffs(state.diffs, sections, state.diffTabState.tabs);
+      for (const k of targetKeys) {
+        applyDiffCardCollapsedInPlace(k, false, orderedDiffs);
       }
-    } else {
-      state.pinnedFileTabs.push(nextTab);
+    }
+    if (scrollToDiffForItem(jumpItem)) {
+      pendingScrollItem = null;
+      return;
     }
   }
 
-  state.activeDiffTabId = tabId;
+  renderDiffRegion({ preserveScroll: false });
+  if (scrollToDiffForItem(jumpItem)) {
+    pendingScrollItem = null;
+    return;
+  }
+
+  const expectedKeys = expectedDiffKeysForPath(item.path, diffSection);
+  if (expectedKeys.length === 0) {
+    pendingScrollItem = null;
+    return;
+  }
+
+  pendingScrollItem = jumpItem;
+  void ensureFileDiffLoaded(item.path, diffSection).then(() => {
+    if (
+      jumpSeq !== fileJumpSeq ||
+      state.activeRepo !== targetRepo ||
+      state.diffTabState.activeTabId !== targetTab.id
+    ) {
+      return;
+    }
+    renderDiffRegion({ preserveScroll: false });
+    if (scrollToDiffForItem(jumpItem)) {
+      pendingScrollItem = null;
+    }
+  });
+}
+
+function openSingleFileTab(item: SectionFileItem, pin = false): void {
+  saveActiveTabScroll();
+  const section: "staged" | "unstaged" | "branch" =
+    state.scope === "branch"
+      ? "branch"
+      : item.section === "staged" || (item.section !== "unstaged" && item.checkState === "checked")
+        ? "staged"
+        : "unstaged";
+  const tabId = `file:${section}:${item.path}`;
+  state.diffTabState = openFileDiffTab(state.diffTabState, {
+    kind: "file",
+    id: tabId,
+    label: item.fileName,
+    path: item.path,
+    section,
+    pinned: pin,
+  });
+
   state.activeKey = item.key;
+  state.focusedHunkId = null;
+  state.confirmDiscardHunkId = null;
+  pendingScrollItem = null;
+  const jumpSeq = ++fileJumpSeq;
+  const targetRepo = state.activeRepo;
   state.collapsedDiffKeys.delete(`${section}:${item.path}`);
   state.collapsedDiffKeys.delete(`branch:${item.path}`);
 
   const isNarrow = (shellDom?.root.clientWidth ?? 0) < 760;
-  if (isNarrow && !state.splitNarrow) {
-    state.narrowTab = "diff";
-    renderNarrowTabs();
+  if (isNarrow) {
+    setNarrowTab("diff");
   }
 
   updateActiveRowHighlight();
@@ -918,6 +1061,13 @@ function openSingleFileTab(item: SectionFileItem, pin = false): void {
   } else {
     renderDiffRegion({ preserveScroll: false });
     void ensureFileDiffLoaded(item.path, section).then(() => {
+      if (
+        jumpSeq !== fileJumpSeq ||
+        state.activeRepo !== targetRepo ||
+        state.diffTabState.activeTabId !== tabId
+      ) {
+        return;
+      }
       renderDiffRegion({ preserveScroll: false });
     });
   }
@@ -928,30 +1078,6 @@ async function copyText(text: string): Promise<void> {
     await navigator.clipboard.writeText(text);
   } catch {
     // Fallback ignored inside restricted iframes.
-  }
-}
-
-async function sendDiffSummaryToAgent(): Promise<void> {
-  if (!state.status || !state.canUpdateContext) {
-    return;
-  }
-  const lines = [
-    `Git Diff Summary for ${state.status.repoName} (${state.status.branch.head}) — ${state.status.totalFiles} files (+${state.status.totalAdded} -${state.status.totalRemoved}):`,
-    ...state.status.entries.slice(0, 60).map((e) => {
-      const staged = e.stagedKind ? `staged:${e.stagedKind}` : "";
-      const unstaged = e.unstagedKind ? `unstaged:${e.unstagedKind}` : "";
-      const flags = [staged, unstaged].filter(Boolean).join(", ");
-      const add = e.stagedStat.added + e.unstagedStat.added;
-      const del = e.stagedStat.removed + e.unstagedStat.removed;
-      return `- ${e.path} [${flags}] (+${add} -${del})`;
-    }),
-  ];
-  try {
-    await app.updateModelContext({
-      content: [{ type: "text", text: lines.join("\n") }],
-    });
-  } catch {
-    // Ignore when host surface disallows context updates.
   }
 }
 
@@ -1265,19 +1391,29 @@ function buildContextMenu(): HTMLElement | null {
           () => {
             // Diff cards always use `unstaged:<path>` regardless of sidebar groupBy mode.
             state.confirmRestoreKey = `unstaged:${item.path}`;
-            openSingleFileTab({ ...item, section: "unstaged" }, false);
+            openFileInSectionTab(item, {
+              kind: "unstaged",
+              id: "unstaged",
+              label: "Unstaged Changes",
+            });
           },
           true,
         );
       }
       addSep();
       addAction("Unstaged Changes", () => {
-        state.activeDiffTabId = "unstaged";
-        renderDiffRegion({ preserveScroll: false });
+        openFileInSectionTab(item, {
+          kind: "unstaged",
+          id: "unstaged",
+          label: "Unstaged Changes",
+        });
       });
       addAction("Staged Changes", () => {
-        state.activeDiffTabId = "staged";
-        renderDiffRegion({ preserveScroll: false });
+        openFileInSectionTab(item, {
+          kind: "staged",
+          id: "staged",
+          label: "Staged Changes",
+        });
       });
       addSep();
     }
@@ -1292,14 +1428,15 @@ function buildContextMenu(): HTMLElement | null {
     addAction("Open File Diff", () => openSingleFileTab(item, false));
     addAction("Open File Diff (New Tab)", () => openSingleFileTab(item, true));
     addAction("Jump in Project Diff", () => {
-      state.activeDiffTabId = state.scope === "branch" ? "branch" : "uncommitted";
-      const isNarrow = (shellDom?.root.clientWidth ?? 0) < 760;
-      if (isNarrow && !state.splitNarrow) {
-        state.narrowTab = "diff";
-        renderNarrowTabs();
-      }
-      renderDiffRegion({ preserveScroll: false });
-      requestAnimationFrame(() => scrollToDiffForItem(item));
+      const targetTab: DiffTab =
+        state.scope === "branch"
+          ? {
+              kind: "branch",
+              id: "branch",
+              label: `Branch vs ${state.status?.baseBranch ?? state.baseBranch ?? "base"}`,
+            }
+          : { kind: "uncommitted", id: "uncommitted", label: "Uncommitted Changes" };
+      openFileInSectionTab(item, targetTab);
     });
     addAction("View File", () => void openFileInHost(item.path));
   } else {
@@ -1411,86 +1548,40 @@ function renderOverlay(): void {
   }
 }
 
-function renderNarrowTabs(): void {
+function setNarrowTab(tab: "changes" | "diff"): void {
+  state.narrowTab = tab;
   const dom = ensureShellDom();
-  if (!dom) return;
-  dom.root.dataset["narrowTab"] = state.narrowTab;
-  dom.root.dataset["splitNarrow"] = String(state.splitNarrow);
-
-  dom.narrowTabsSlot.innerHTML = "";
-  if (!state.status) {
-    return;
+  if (dom) {
+    dom.root.dataset["narrowTab"] = tab;
   }
-
-  const narrowTabs = document.createElement("div");
-  narrowTabs.className = "narrow-tabs";
-  narrowTabs.setAttribute("role", "tablist");
-
-  const changesTab = document.createElement("button");
-  changesTab.className = "narrow-tab-btn";
-  changesTab.type = "button";
-  changesTab.setAttribute("role", "tab");
-  changesTab.setAttribute(
-    "aria-selected",
-    String(!state.splitNarrow && state.narrowTab === "changes"),
-  );
-  changesTab.textContent = `Changes (${state.status.totalFiles.toLocaleString()})`;
-  changesTab.addEventListener("click", () => {
-    state.splitNarrow = false;
-    state.narrowTab = "changes";
-    renderNarrowTabs();
-  });
-
-  const diffTab = document.createElement("button");
-  diffTab.className = "narrow-tab-btn";
-  diffTab.type = "button";
-  diffTab.setAttribute("role", "tab");
-  diffTab.setAttribute("aria-selected", String(!state.splitNarrow && state.narrowTab === "diff"));
-  const diffLabel = document.createElement("span");
-  diffLabel.textContent = "Diff";
-  const diffStats = document.createElement("span");
-  diffStats.className = "diff-stats";
-  const addSpan = document.createElement("span");
-  addSpan.className = "stat-add";
-  addSpan.textContent = `+${state.status.totalAdded.toLocaleString()}`;
-  const delSpan = document.createElement("span");
-  delSpan.className = "stat-del";
-  delSpan.textContent = `-${state.status.totalRemoved.toLocaleString()}`;
-  diffStats.append(addSpan, delSpan);
-  diffTab.append(diffLabel, diffStats);
-  diffTab.addEventListener("click", () => {
-    state.splitNarrow = false;
-    state.narrowTab = "diff";
-    renderNarrowTabs();
-  });
-
-  const splitNarrowBtn = document.createElement("button");
-  splitNarrowBtn.className = "btn btn-ghost";
-  splitNarrowBtn.type = "button";
-  splitNarrowBtn.textContent = state.splitNarrow ? "Single" : "Split";
-  splitNarrowBtn.addEventListener("click", () => {
-    state.splitNarrow = !state.splitNarrow;
-    renderNarrowTabs();
-  });
-
-  narrowTabs.append(changesTab, diffTab, splitNarrowBtn);
-  dom.narrowTabsSlot.appendChild(narrowTabs);
 }
 
 function buildDiffCallbacks(orderedDiffs: ReadonlyArray<FileDiff>): DiffCallbacks {
   return {
+    onShowChanges: () => setNarrowTab("changes"),
     onSelectTab: (tabId) => {
-      state.activeDiffTabId = tabId;
+      saveActiveTabScroll();
+      state.diffTabState = { ...state.diffTabState, activeTabId: tabId };
+      pendingScrollItem = null;
+      fileJumpSeq += 1;
       state.focusedHunkId = null;
       state.confirmDiscardHunkId = null;
-      renderDiffRegion({ preserveScroll: false });
+      renderDiffRegion({ preserveScroll: false, restoreTabScroll: true });
     },
     onCloseTab: (tabId) => {
-      state.pinnedFileTabs = state.pinnedFileTabs.filter((t) => t.id !== tabId);
-      if (state.activeDiffTabId === tabId) {
-        state.activeDiffTabId = state.scope === "branch" ? "branch" : "uncommitted";
-      }
-      renderDiffRegion({ preserveScroll: false });
+      saveActiveTabScroll();
+      state.tabScrollPositions.delete(tabId);
+      state.diffTabState = closeDiffTab(
+        state.diffTabState,
+        tabId,
+        state.scope,
+        state.status?.baseBranch ?? state.baseBranch,
+      );
+      pendingScrollItem = null;
+      fileJumpSeq += 1;
+      state.focusedHunkId = null;
+      state.confirmDiscardHunkId = null;
+      renderDiffRegion({ preserveScroll: false, restoreTabScroll: true });
     },
     onToggleDiffStyle: (style) => {
       state.diffStyle = style;
@@ -1509,7 +1600,7 @@ function buildDiffCallbacks(orderedDiffs: ReadonlyArray<FileDiff>): DiffCallback
       }
       renderDiffRegion({ preserveScroll: true });
     },
-    onOpenFile: (path) => void openFileInHost(path),
+    onOpenFile: (path, line) => void openFileInHost(path, line),
     onStageAll: () =>
       void runMutation(async () => {
         if (!state.activeRepo) return;
@@ -1520,14 +1611,11 @@ function buildDiffCallbacks(orderedDiffs: ReadonlyArray<FileDiff>): DiffCallback
         if (!state.activeRepo) return;
         await callTool("app_unstage", { repoPath: state.activeRepo, paths: [] });
       }),
-    onStageFile: (path) => {
-      // Match Zed: auto-collapse a file's staged diff card after staging from Project Diff.
-      state.collapsedDiffKeys.add(`staged:${path}`);
+    onStageFile: (path) =>
       void runMutation(async () => {
         if (!state.activeRepo) return;
         await callTool("app_stage", { repoPath: state.activeRepo, paths: [path] });
-      });
-    },
+      }),
     onUnstageFile: (path) =>
       void runMutation(async () => {
         if (!state.activeRepo) return;
@@ -1598,23 +1686,19 @@ function buildDiffCallbacks(orderedDiffs: ReadonlyArray<FileDiff>): DiffCallback
   };
 }
 
-function toggleDiffCardInPlace(key: string, orderedDiffs: ReadonlyArray<FileDiff>): void {
-  const collapsed = !state.collapsedDiffKeys.has(key);
-  if (collapsed) {
-    state.collapsedDiffKeys.add(key);
-  } else {
-    state.collapsedDiffKeys.delete(key);
-  }
-
+function applyDiffCardCollapsedInPlace(
+  key: string,
+  collapsed: boolean,
+  orderedDiffs: ReadonlyArray<FileDiff>,
+): boolean {
   const dom = shellDom;
-  if (!dom) return;
+  if (!dom) return false;
 
   const card = dom.diffPaneEl.querySelector<HTMLElement>(
     `.diff-card[data-diff-key="${CSS.escape(key)}"]`,
   );
   if (!card) {
-    renderDiffRegion({ preserveScroll: true });
-    return;
+    return false;
   }
 
   const chev = card.querySelector<HTMLElement>(".diff-collapse-btn .chevron");
@@ -1623,8 +1707,6 @@ function toggleDiffCardInPlace(key: string, orderedDiffs: ReadonlyArray<FileDiff
   }
   const collapseBtn = card.querySelector<HTMLElement>(".diff-collapse-btn");
   collapseBtn?.setAttribute("aria-expanded", String(!collapsed));
-  const titleArea = card.querySelector<HTMLElement>(".diff-card-title");
-  titleArea?.setAttribute("aria-expanded", String(!collapsed));
 
   const body = card.querySelector<HTMLElement>(".diff-card-body");
   if (body) {
@@ -1658,9 +1740,88 @@ function toggleDiffCardInPlace(key: string, orderedDiffs: ReadonlyArray<FileDiff
   if (lastBtn && (lastBtn.textContent === "Collapse All" || lastBtn.textContent === "Expand All")) {
     lastBtn.textContent = allCollapsed ? "Expand All" : "Collapse All";
   }
+  return true;
 }
 
-function renderDiffRegion(options: { readonly preserveScroll: boolean }): void {
+function toggleDiffCardInPlace(key: string, orderedDiffs: ReadonlyArray<FileDiff>): void {
+  const collapsed = !state.collapsedDiffKeys.has(key);
+  if (collapsed) {
+    state.collapsedDiffKeys.add(key);
+  } else {
+    state.collapsedDiffKeys.delete(key);
+  }
+  if (!applyDiffCardCollapsedInPlace(key, collapsed, orderedDiffs)) {
+    renderDiffRegion({ preserveScroll: true });
+  }
+}
+
+function computeTabTotals(
+  activeTab: DiffTab | undefined,
+  orderedDiffs: ReadonlyArray<FileDiff>,
+  status: RepoStatusPayload,
+): { readonly added: number; readonly removed: number; readonly omittedFiles: number } {
+  const tabAdded = orderedDiffs.reduce((sum, d) => sum + d.added, 0);
+  const tabRemoved = orderedDiffs.reduce((sum, d) => sum + d.removed, 0);
+
+  if (!activeTab || activeTab.kind === "file") {
+    return { added: tabAdded, removed: tabRemoved, omittedFiles: 0 };
+  }
+  if (activeTab.kind === "uncommitted") {
+    const totalExpected = status.entries.reduce(
+      (sum, e) => sum + (e.stagedKind !== null ? 1 : 0) + (e.unstagedKind !== null ? 1 : 0),
+      0,
+    );
+    return {
+      added: status.totalAdded,
+      removed: status.totalRemoved,
+      omittedFiles: state.loadingDiffs ? 0 : Math.max(0, totalExpected - orderedDiffs.length),
+    };
+  }
+  if (activeTab.kind === "staged") {
+    let added = 0;
+    let removed = 0;
+    let totalExpected = 0;
+    for (const e of status.entries) {
+      if (e.stagedKind !== null) {
+        totalExpected += 1;
+        added += e.stagedStat.added;
+        removed += e.stagedStat.removed;
+      }
+    }
+    return {
+      added,
+      removed,
+      omittedFiles: state.loadingDiffs ? 0 : Math.max(0, totalExpected - orderedDiffs.length),
+    };
+  }
+  if (activeTab.kind === "unstaged") {
+    let added = 0;
+    let removed = 0;
+    let totalExpected = 0;
+    for (const e of status.entries) {
+      if (e.unstagedKind !== null) {
+        totalExpected += 1;
+        added += e.unstagedStat.added;
+        removed += e.unstagedStat.removed;
+      }
+    }
+    return {
+      added,
+      removed,
+      omittedFiles: state.loadingDiffs ? 0 : Math.max(0, totalExpected - orderedDiffs.length),
+    };
+  }
+  return {
+    added: status.totalAdded,
+    removed: status.totalRemoved,
+    omittedFiles: state.loadingDiffs ? 0 : Math.max(0, status.totalFiles - orderedDiffs.length),
+  };
+}
+
+function renderDiffRegion(options: {
+  readonly preserveScroll: boolean;
+  readonly restoreTabScroll?: boolean;
+}): void {
   const dom = ensureShellDom();
   if (!dom || !state.status) {
     return;
@@ -1668,23 +1829,27 @@ function renderDiffRegion(options: { readonly preserveScroll: boolean }): void {
 
   const prevScrollTop = options.preserveScroll && diffScrollEl ? diffScrollEl.scrollTop : 0;
   const sections = computeSections();
-  const tabs = buildDiffTabs();
-  if (!tabs.some((t) => t.id === state.activeDiffTabId)) {
-    state.activeDiffTabId = tabs[0]?.id ?? "uncommitted";
+  syncBranchTabLabel();
+  const tabs = state.diffTabState.tabs;
+  if (!tabs.some((t) => t.id === state.diffTabState.activeTabId)) {
+    state.diffTabState = {
+      ...state.diffTabState,
+      activeTabId: tabs[0]?.id ?? (state.scope === "branch" ? "branch" : "uncommitted"),
+    };
   }
+  const activeTab = tabs.find((t) => t.id === state.diffTabState.activeTabId) ?? tabs[0];
   const orderedDiffs = filterAndOrderDiffs(state.diffs, sections, tabs);
-  const tabAdded = orderedDiffs.reduce((sum, d) => sum + d.added, 0);
-  const tabRemoved = orderedDiffs.reduce((sum, d) => sum + d.removed, 0);
+  const totals = computeTabTotals(activeTab, orderedDiffs, state.status);
 
   diffScrollEl = renderDiffPane(
     dom.diffPaneEl,
     {
       tabs,
-      activeTabId: state.activeDiffTabId,
+      activeTabId: state.diffTabState.activeTabId,
       diffs: orderedDiffs,
-      totalAdded: state.activeDiffTabId === "uncommitted" ? state.status.totalAdded : tabAdded,
-      totalRemoved: state.activeDiffTabId === "uncommitted" ? state.status.totalRemoved : tabRemoved,
-      omittedFiles: state.activeDiffTabId === "uncommitted" ? state.omittedFiles : 0,
+      totalAdded: totals.added,
+      totalRemoved: totals.removed,
+      omittedFiles: totals.omittedFiles,
       totalDiffFiles: state.totalDiffFiles,
       scope: state.scope,
       diffStyle: state.diffStyle,
@@ -1701,8 +1866,11 @@ function renderDiffRegion(options: { readonly preserveScroll: boolean }): void {
     buildDiffCallbacks(orderedDiffs),
   );
 
-  if (options.preserveScroll && prevScrollTop > 0) {
-    diffScrollEl.scrollTop = prevScrollTop;
+  const restoredScroll = options.restoreTabScroll
+    ? (state.tabScrollPositions.get(state.diffTabState.activeTabId) ?? 0)
+    : prevScrollTop;
+  if ((options.preserveScroll || options.restoreTabScroll) && restoredScroll > 0) {
+    diffScrollEl.scrollTop = restoredScroll;
   }
   setupScrollSync(diffScrollEl);
 }
@@ -1718,13 +1886,11 @@ function buildTreeRenderState(sections: ReadonlyArray<SectionGroup>): TreeRender
     groupBy: state.groupBy,
     diffStyle: state.diffStyle,
     scope: state.scope,
-    filterQuery: state.filterQuery,
     activeKey: state.activeKey,
     collapsedSections: state.collapsedSections,
     collapsedDirs: state.collapsedDirs,
     folderRenderLimits: state.folderRenderLimits,
     busy: state.busy,
-    canUpdateContext: state.canUpdateContext,
     confirmRestoreAll: state.confirmRestoreAll,
     commitMessage: state.commitMessage,
     amendMode: state.amendMode,
@@ -1769,7 +1935,10 @@ function buildTreeCallbacks(sections: ReadonlyArray<SectionGroup>): TreeCallback
     onChangeScope: (scope, baseBranch) => {
       state.scope = scope;
       state.baseBranch = baseBranch;
-      state.activeDiffTabId = scope === "branch" ? "branch" : "uncommitted";
+      state.diffTabState = createInitialDiffTabs(scope, baseBranch);
+      state.tabScrollPositions.clear();
+      pendingScrollItem = null;
+      fileJumpSeq += 1;
       void persistPrefs();
       void refreshRepo();
     },
@@ -1792,18 +1961,22 @@ function buildTreeCallbacks(sections: ReadonlyArray<SectionGroup>): TreeCallback
       renderChangesHeaderRegion();
       renderDiffRegion({ preserveScroll: true });
     },
-    onChangeFilter: (query) => {
-      state.filterQuery = query;
-      // Only update the tree and diff list; leave the header & filter input untouched.
-      renderChangesTreeRegion();
-      renderDiffRegion({ preserveScroll: true });
-    },
     onFocusDiff: () => {
-      state.activeDiffTabId = state.scope === "branch" ? "branch" : "uncommitted";
+      saveActiveTabScroll();
+      const targetTab: DiffTab =
+        state.scope === "branch"
+          ? {
+              kind: "branch",
+              id: "branch",
+              label: `Branch vs ${state.status?.baseBranch ?? state.baseBranch ?? "base"}`,
+            }
+          : { kind: "uncommitted", id: "uncommitted", label: "Uncommitted Changes" };
+      state.diffTabState = openDiffTab(state.diffTabState, targetTab);
+      pendingScrollItem = null;
+      fileJumpSeq += 1;
       const isNarrow = (shellDom?.root.clientWidth ?? 0) < 760;
-      if (isNarrow && !state.splitNarrow) {
-        state.narrowTab = "diff";
-        renderNarrowTabs();
+      if (isNarrow) {
+        setNarrowTab("diff");
       }
       renderDiffRegion({ preserveScroll: false });
       diffScrollEl?.scrollTo({
@@ -1842,7 +2015,11 @@ function buildTreeCallbacks(sections: ReadonlyArray<SectionGroup>): TreeCallback
       renderChangesTreeRegion();
     },
     onSelectFile: (item, openPinnedTab) => {
-      openSingleFileTab(item, openPinnedTab);
+      if (openPinnedTab) {
+        openSingleFileTab(item, true);
+      } else {
+        openFileInSectionTab(item);
+      }
     },
     onContextMenuFile: (item, x, y) => {
       state.contextMenu = { kind: "file", item, x, y };
@@ -1875,7 +2052,6 @@ function buildTreeCallbacks(sections: ReadonlyArray<SectionGroup>): TreeCallback
       state.confirmRestoreAll = armed;
       renderChangesHeaderRegion();
     },
-    onSendContextToAgent: () => void sendDiffSummaryToAgent(),
     onChangeCommitMessage: (val) => {
       state.commitMessage = val;
       if (state.activeRepo) {
@@ -1971,7 +2147,6 @@ function renderLoadingOrWorkspace(): void {
 
   if (!state.status) {
     dom.workspaceEl.hidden = true;
-    dom.narrowTabsSlot.innerHTML = "";
     dom.loadingSlot.hidden = false;
     dom.loadingSlot.innerHTML = "";
 
@@ -2000,7 +2175,7 @@ function renderAll(options: { readonly preserveDiffScroll?: boolean; readonly si
   renderBanner();
   renderLoadingOrWorkspace();
   if (state.status) {
-    renderNarrowTabs();
+    dom.root.dataset["narrowTab"] = state.narrowTab;
     renderDiffRegion({ preserveScroll: options.preserveDiffScroll ?? true });
     renderChangesRegion(options.silent ?? false);
   }
@@ -2133,8 +2308,6 @@ async function boot(): Promise<void> {
   if (ctx?.styles?.variables) {
     applyHostStyleVariables(ctx.styles.variables);
   }
-  const caps = app.getHostCapabilities();
-  state.canUpdateContext = Boolean(caps?.updateModelContext);
 }
 
 renderAll({ preserveDiffScroll: false });

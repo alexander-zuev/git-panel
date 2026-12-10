@@ -44,6 +44,31 @@ describe("computeInlineWordDiff and pairChangedLines", () => {
     assert.ok(delEntry?.segments?.some((s) => s.changed && s.text === "oldName"));
     assert.ok(addEntry?.segments?.some((s) => s.changed && s.text === "newName"));
   });
+
+  it("classifies gutter bars as modified, deleted, added, or null like Zed", () => {
+    const enriched = enrichHunkLines([
+      { kind: "context", oldLine: 1, newLine: 1, text: "const a = 1;" },
+      { kind: "del", oldLine: 2, newLine: null, text: "const b = 2;" },
+      { kind: "add", oldLine: null, newLine: 2, text: "const b = 20;" },
+      { kind: "context", oldLine: 3, newLine: 3, text: "const c = 3;" },
+      { kind: "del", oldLine: 4, newLine: null, text: "const dead = true;" },
+      { kind: "context", oldLine: 5, newLine: 4, text: "const d = 4;" },
+      { kind: "add", oldLine: null, newLine: 5, text: "const added = 5;" },
+    ]);
+
+    assert.deepEqual(
+      enriched.unified.map((e) => [e.line.kind, e.gutterBar]),
+      [
+        ["context", null],
+        ["del", "modified"],
+        ["add", "modified"],
+        ["context", null],
+        ["del", "deleted"],
+        ["context", null],
+        ["add", "added"],
+      ],
+    );
+  });
 });
 
 describe("parseWorktreeListPorcelain", () => {
