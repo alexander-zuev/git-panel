@@ -2,19 +2,39 @@
 
 A Zed-style Git panel and stacked project diff plugin (MCP App) for [Google Antigravity](https://antigravity.google).
 
-![Git Panel showing stacked project diff, word-level highlights, compact directory tree, and worktree switcher](assets/screenshot.png)
+![Stacked Unstaged Changes diff with single-column Zed gutter, word-level highlights, hover hunk actions, and compact Staged/Unstaged directory tree](assets/screenshot.png)
 
 ## Features
 
 - **Zed-style Changes panel:** Switch between `Tree` (compact single-child directory paths with vertical guides) and `List` views.
 - **Flexible grouping:** Group files by `Staged & Unstaged` (collapsible sections with counts), `Tracked & Untracked`, or `None`. Partially staged files (`MM`) appear in both `Staged` and `Unstaged` with separate line counts.
-- **Tri-state staging checkboxes:** Stage or unstage individual files, entire folders, or whole sections in one click, plus per-hunk `Stage Hunk`, `Unstage Hunk`, and `Discard Hunk` inside the diff view.
-- **Stacked Project Diff with tabs:** Browse `Uncommitted Changes`, `Unstaged Changes`, `Staged Changes`, branch diffs (`Branch vs <base>`), and single-file diff tabs (`Cmd/Ctrl+click` or right-click → `Open File Diff`).
-- **Syntax highlighting & word-level diffs:** Dual-side Shiki syntax highlighting (20 bundled languages, zero WASM) layered cleanly with similarity-paired intra-line word highlights, soft-wrapped Unified/Split layouts, `p`/`n` hunk navigation, and scroll sync.
+- **Tri-state staging checkboxes:** Stage or unstage individual files, entire folders, or whole sections in one click, plus hover-only `Stage`, `Unstage`, and `Restore` hunk actions inside the diff view.
+- **Stacked Project Diff with tabs:** Open `Unstaged Changes` and `Staged Changes` on demand from the tree, inspect `Uncommitted Changes` or `Branch vs <base>`, and `Cmd/Ctrl+click` any file for a pinned single-file diff tab.
+- **Syntax highlighting & word-level diffs:** Dual-side Shiki syntax highlighting (20 bundled languages, zero WASM) layered cleanly with similarity-paired intra-line word highlights, soft-wrapped Unified/Split layouts, `p`/`n` hunk navigation, and anchored scroll stability.
 - **Worktree-aware switcher:** Discovers linked Git worktrees (`git worktree list`), groups repos into **Active** (dirty or open workspace root) and **Inactive / Clean**, sorts by recency, and cycles with `‹` / `›` (`[` / `]`).
 - **`/git-panel` slash skill:** Run `/git-panel` inside any project or worktree conversation to open the side pane directly on that conversation's active repository.
-- **Large-repo protection:** Handles NUL-delimited filenames (spaces, unicode, renames), binary files, unborn repos, detached HEAD, auto-collapsed huge directories, and 400-line per-file truncation with on-demand `Load Full Diff`.
-- **Commit & Amend:** Write commit messages directly in the footer (`⌘Enter`), toggle `Amend`, or open any file in Antigravity's native file tab (`Open File`).
+- **Large-repo protection:** Handles NUL-delimited filenames (spaces, unicode, renames), binary files, unborn repos, detached HEAD, auto-collapsed huge directories, independent per-section diff budgets, and 400-line per-file truncation with on-demand `Load Full Diff`.
+- **Commit & Amend:** Write commit messages directly in the footer (`⌘Enter`), toggle `Amend`, or click any filename or line number to open the file in Antigravity (`Open File`).
+
+## Screenshots
+
+### Side-by-Side Split Diff & Single-File Tab
+
+`Cmd/Ctrl+click` any file in the tree to pin it in its own tab, switch between Unified and Split layouts, and stage or restore the file from its header or toolbar.
+
+![Split side-by-side diff in a pinned single-file tab showing dual syntax highlighting, inline word diffs, and inline file header actions](assets/screenshot-split-diff.png)
+
+### Worktree Switcher & Branch Diff
+
+Switch across linked Git worktrees and repositories grouped by **Active** (uncommitted changes) and **Inactive / Clean**, or change scope to `Branch vs <base>` to review all commits ahead of the base branch.
+
+![Worktree-aware repository switcher popover showing Active and Inactive groups over a Branch vs main diff](assets/screenshot-worktree-switcher.png)
+
+### Compact Antigravity Side-Pane Mode
+
+In narrow side-pane layouts (`< 760px`), Git Panel switches cleanly between the compact `Changes` tree and a soft-wrapped diff view with a `‹ Changes` back button and zero horizontal scrolling.
+
+![Side-by-side view of Antigravity narrow side-pane mode showing the Changes tree on the left and the soft-wrapped diff view with the Changes back button on the right](assets/screenshot-side-pane.png)
 
 ## Install
 
