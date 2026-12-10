@@ -1,7 +1,7 @@
 {
   "name": "git-panel",
   "displayName": "Git Panel",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Zed-style Git panel and stacked project diff for Antigravity with collapsible Staged/Unstaged grouping, compact directory tree, word-level diffs, and file or hunk staging.",
   "author": {
     "name": "Alexander Zuev",
