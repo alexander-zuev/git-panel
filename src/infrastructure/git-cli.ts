@@ -394,9 +394,98 @@ export type GetDiffsOptions = {
   readonly baseBranch: string | null;
   readonly section?: DiffSectionKind | "all";
   readonly paths?: ReadonlyArray<string>;
+  readonly includePaths?: ReadonlyArray<string>;
   readonly maxLinesPerFile: number;
   readonly maxFiles?: number;
 };
+
+function selectEntriesWithBudget<T extends { readonly path: string }>(
+  entries: ReadonlyArray<T>,
+  budget: number,
+  includeSet: ReadonlySet<string> | null,
+): ReadonlyArray<T> {
+  if (entries.length <= budget) {
+    return entries;
+  }
+  const selected: T[] = [];
+  const chosenPaths = new Set<string>();
+  // Keep explicitly viewed or open-tab files first so active diffs never vanish on refresh.
+  if (includeSet && includeSet.size > 0) {
+    for (const entry of entries) {
+      if (includeSet.has(entry.path)) {
+        selected.push(entry);
+        chosenPaths.add(entry.path);
+      }
+    }
+  }
+  for (const entry of entries) {
+    if (selected.length >= budget) {
+      break;
+    }
+    if (!chosenPaths.has(entry.path)) {
+      selected.push(entry);
+      chosenPaths.add(entry.path);
+    }
+  }
+  return selected;
+}
+
+function selectUnstagedWithBudget<T extends { readonly path: string }>(
+  trackedEntries: ReadonlyArray<T>,
+  untrackedEntries: ReadonlyArray<T>,
+  budget: number,
+  includeSet: ReadonlySet<string> | null,
+): {
+  readonly trackedSelected: ReadonlyArray<T>;
+  readonly untrackedSelected: ReadonlyArray<T>;
+} {
+  if (trackedEntries.length + untrackedEntries.length <= budget) {
+    return { trackedSelected: trackedEntries, untrackedSelected: untrackedEntries };
+  }
+  const trackedSelected: T[] = [];
+  const untrackedSelected: T[] = [];
+  const chosenTracked = new Set<string>();
+  const chosenUntracked = new Set<string>();
+
+  if (includeSet && includeSet.size > 0) {
+    for (const entry of trackedEntries) {
+      if (includeSet.has(entry.path)) {
+        trackedSelected.push(entry);
+        chosenTracked.add(entry.path);
+      }
+    }
+    for (const entry of untrackedEntries) {
+      if (includeSet.has(entry.path)) {
+        untrackedSelected.push(entry);
+        chosenUntracked.add(entry.path);
+      }
+    }
+  }
+
+  let used = trackedSelected.length + untrackedSelected.length;
+  for (const entry of trackedEntries) {
+    if (used >= budget) {
+      break;
+    }
+    if (!chosenTracked.has(entry.path)) {
+      trackedSelected.push(entry);
+      chosenTracked.add(entry.path);
+      used += 1;
+    }
+  }
+  for (const entry of untrackedEntries) {
+    if (used >= budget) {
+      break;
+    }
+    if (!chosenUntracked.has(entry.path)) {
+      untrackedSelected.push(entry);
+      chosenUntracked.add(entry.path);
+      used += 1;
+    }
+  }
+
+  return { trackedSelected, untrackedSelected };
+}
 
 export async function getProjectDiffs(
   repoPath: string,
@@ -404,6 +493,8 @@ export async function getProjectDiffs(
 ): Promise<ProjectDiffsResponse> {
   const root = await resolveRepoRoot(repoPath);
   const explicitPaths = options.paths && options.paths.length > 0 ? options.paths : null;
+  const includeSet =
+    options.includePaths && options.includePaths.length > 0 ? new Set(options.includePaths) : null;
   const maxFiles = explicitPaths ? Number.POSITIVE_INFINITY : (options.maxFiles ?? 50);
 
   if (options.scope === "branch") {
@@ -440,7 +531,9 @@ export async function getProjectDiffs(
       kindByPath.set(e.path, e.unstagedKind ?? e.stagedKind ?? "modified");
     }
 
-    const targetPaths = explicitPaths ?? branchEntries.slice(0, maxFiles).map((e) => e.path);
+    const targetPaths =
+      explicitPaths ??
+      selectEntriesWithBudget(branchEntries, maxFiles, includeSet).map((e) => e.path);
     const totalDiffFiles = explicitPaths ? explicitPaths.length : branchEntries.length;
     if (targetPaths.length === 0) {
       return { diffs: [], totalDiffFiles, omittedFiles: 0 };
@@ -498,13 +591,12 @@ export async function getProjectDiffs(
   const totalDiffFiles =
     stagedEntries.length + trackedUnstagedEntries.length + untrackedEntries.length;
 
-  // Budget prioritizes staged & tracked changes over huge untracked directories.
-  let remaining = maxFiles;
-  const stagedSelected = stagedEntries.slice(0, remaining);
-  remaining = Math.max(0, remaining - stagedSelected.length);
-  const trackedUnstagedSelected = trackedUnstagedEntries.slice(0, remaining);
-  remaining = Math.max(0, remaining - trackedUnstagedSelected.length);
-  const untrackedSelected = untrackedEntries.slice(0, remaining);
+  // Give staged and unstaged independent budgets so staging files never starves Unstaged Changes.
+  const stagedSelected = selectEntriesWithBudget(stagedEntries, maxFiles, includeSet);
+  const {
+    trackedSelected: trackedUnstagedSelected,
+    untrackedSelected,
+  } = selectUnstagedWithBudget(trackedUnstagedEntries, untrackedEntries, maxFiles, includeSet);
 
   const diffs: FileDiff[] = [];
 

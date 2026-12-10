@@ -304,6 +304,7 @@ async function main(): Promise<void> {
         baseBranch: z.string().nullable().optional(),
         section: z.enum(["staged", "unstaged", "branch", "all"]).optional(),
         paths: z.array(z.string()).optional(),
+        includePaths: z.array(z.string()).optional(),
         maxLinesPerFile: z.number().int().min(0).default(400),
         maxFiles: z.number().int().min(1).max(200).optional(),
       },
@@ -316,6 +317,7 @@ async function main(): Promise<void> {
           baseBranch: args.baseBranch ?? null,
           ...(args.section !== undefined ? { section: args.section } : {}),
           ...(args.paths !== undefined ? { paths: args.paths } : {}),
+          ...(args.includePaths !== undefined ? { includePaths: args.includePaths } : {}),
           ...(args.maxFiles !== undefined ? { maxFiles: args.maxFiles } : {}),
           maxLinesPerFile: args.maxLinesPerFile,
         });

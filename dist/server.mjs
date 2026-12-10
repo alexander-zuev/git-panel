@@ -37780,9 +37780,80 @@ async function getRepoStatus(repoPath, scope, requestedBaseBranch = null) {
     untrackedStatsSkipped
   };
 }
+function selectEntriesWithBudget(entries, budget, includeSet) {
+  if (entries.length <= budget) {
+    return entries;
+  }
+  const selected = [];
+  const chosenPaths = /* @__PURE__ */ new Set();
+  if (includeSet && includeSet.size > 0) {
+    for (const entry of entries) {
+      if (includeSet.has(entry.path)) {
+        selected.push(entry);
+        chosenPaths.add(entry.path);
+      }
+    }
+  }
+  for (const entry of entries) {
+    if (selected.length >= budget) {
+      break;
+    }
+    if (!chosenPaths.has(entry.path)) {
+      selected.push(entry);
+      chosenPaths.add(entry.path);
+    }
+  }
+  return selected;
+}
+function selectUnstagedWithBudget(trackedEntries, untrackedEntries, budget, includeSet) {
+  if (trackedEntries.length + untrackedEntries.length <= budget) {
+    return { trackedSelected: trackedEntries, untrackedSelected: untrackedEntries };
+  }
+  const trackedSelected = [];
+  const untrackedSelected = [];
+  const chosenTracked = /* @__PURE__ */ new Set();
+  const chosenUntracked = /* @__PURE__ */ new Set();
+  if (includeSet && includeSet.size > 0) {
+    for (const entry of trackedEntries) {
+      if (includeSet.has(entry.path)) {
+        trackedSelected.push(entry);
+        chosenTracked.add(entry.path);
+      }
+    }
+    for (const entry of untrackedEntries) {
+      if (includeSet.has(entry.path)) {
+        untrackedSelected.push(entry);
+        chosenUntracked.add(entry.path);
+      }
+    }
+  }
+  let used = trackedSelected.length + untrackedSelected.length;
+  for (const entry of trackedEntries) {
+    if (used >= budget) {
+      break;
+    }
+    if (!chosenTracked.has(entry.path)) {
+      trackedSelected.push(entry);
+      chosenTracked.add(entry.path);
+      used += 1;
+    }
+  }
+  for (const entry of untrackedEntries) {
+    if (used >= budget) {
+      break;
+    }
+    if (!chosenUntracked.has(entry.path)) {
+      untrackedSelected.push(entry);
+      chosenUntracked.add(entry.path);
+      used += 1;
+    }
+  }
+  return { trackedSelected, untrackedSelected };
+}
 async function getProjectDiffs(repoPath, options) {
   const root = await resolveRepoRoot(repoPath);
   const explicitPaths = options.paths && options.paths.length > 0 ? options.paths : null;
+  const includeSet = options.includePaths && options.includePaths.length > 0 ? new Set(options.includePaths) : null;
   const maxFiles = explicitPaths ? Number.POSITIVE_INFINITY : options.maxFiles ?? 50;
   if (options.scope === "branch") {
     const porcelainRaw2 = await runGit(root, [
@@ -37815,7 +37886,7 @@ async function getProjectDiffs(repoPath, options) {
     for (const e of branchEntries) {
       kindByPath.set(e.path, e.unstagedKind ?? e.stagedKind ?? "modified");
     }
-    const targetPaths = explicitPaths ?? branchEntries.slice(0, maxFiles).map((e) => e.path);
+    const targetPaths = explicitPaths ?? selectEntriesWithBudget(branchEntries, maxFiles, includeSet).map((e) => e.path);
     const totalDiffFiles2 = explicitPaths ? explicitPaths.length : branchEntries.length;
     if (targetPaths.length === 0) {
       return { diffs: [], totalDiffFiles: totalDiffFiles2, omittedFiles: 0 };
@@ -37857,12 +37928,11 @@ async function getProjectDiffs(repoPath, options) {
   ) : [];
   const untrackedEntries = wanted === "all" || wanted === "unstaged" ? parsed.entries.filter((e) => !e.tracked && (!pathFilter || pathFilter.has(e.path))) : [];
   const totalDiffFiles = stagedEntries.length + trackedUnstagedEntries.length + untrackedEntries.length;
-  let remaining = maxFiles;
-  const stagedSelected = stagedEntries.slice(0, remaining);
-  remaining = Math.max(0, remaining - stagedSelected.length);
-  const trackedUnstagedSelected = trackedUnstagedEntries.slice(0, remaining);
-  remaining = Math.max(0, remaining - trackedUnstagedSelected.length);
-  const untrackedSelected = untrackedEntries.slice(0, remaining);
+  const stagedSelected = selectEntriesWithBudget(stagedEntries, maxFiles, includeSet);
+  const {
+    trackedSelected: trackedUnstagedSelected,
+    untrackedSelected
+  } = selectUnstagedWithBudget(trackedUnstagedEntries, untrackedEntries, maxFiles, includeSet);
   const diffs = [];
   if (stagedSelected.length > 0) {
     const stagedPaths = stagedSelected.map((e) => e.path);
@@ -38607,6 +38677,7 @@ async function main() {
         baseBranch: external_exports.string().nullable().optional(),
         section: external_exports.enum(["staged", "unstaged", "branch", "all"]).optional(),
         paths: external_exports.array(external_exports.string()).optional(),
+        includePaths: external_exports.array(external_exports.string()).optional(),
         maxLinesPerFile: external_exports.number().int().min(0).default(400),
         maxFiles: external_exports.number().int().min(1).max(200).optional()
       },
@@ -38619,6 +38690,7 @@ async function main() {
           baseBranch: args.baseBranch ?? null,
           ...args.section !== void 0 ? { section: args.section } : {},
           ...args.paths !== void 0 ? { paths: args.paths } : {},
+          ...args.includePaths !== void 0 ? { includePaths: args.includePaths } : {},
           ...args.maxFiles !== void 0 ? { maxFiles: args.maxFiles } : {},
           maxLinesPerFile: args.maxLinesPerFile
         });

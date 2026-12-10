@@ -555,7 +555,15 @@ export function renderDiffPane(
   }
   tabBar.appendChild(tabList);
   mount.appendChild(tabBar);
-  activeTabBtn?.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+  if (activeTabBtn) {
+    const tabLeft = activeTabBtn.offsetLeft;
+    const tabRight = tabLeft + activeTabBtn.offsetWidth;
+    if (tabLeft < tabList.scrollLeft) {
+      tabList.scrollLeft = tabLeft;
+    } else if (tabRight > tabList.scrollLeft + tabList.clientWidth) {
+      tabList.scrollLeft = tabRight - tabList.clientWidth;
+    }
+  }
 
   // 2. Zed Diff Toolbar (Unified/Split, Total Stats, Prev/Next Hunk, Stage/Unstage, Collapse)
   const toolbar = el("div", "diff-toolbar");
@@ -859,6 +867,7 @@ export function populateDiffCardBody(
   for (const hunk of diff.hunks) {
     const hunkBlock = el("div", "diff-hunk");
     hunkBlock.dataset["hunkId"] = hunk.id;
+    hunkBlock.dataset["oldStart"] = String(hunk.oldStart);
     hunkBlock.dataset["focusedHunk"] = String(state.focusedHunkId === hunk.id);
 
     if (state.scope === "uncommitted" && hunk.patch.length > 0 && diff.kind !== "untracked") {

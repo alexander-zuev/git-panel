@@ -28,6 +28,7 @@ import {
   type SectionFileItem,
   type SectionGroup,
   type SectionId,
+  type StatusEntry,
   type UiPrefs,
   type ViewMode,
 } from "../domain/git-types.ts";
@@ -56,6 +57,29 @@ type BootstrapPayload = {
 type ContextMenuState =
   | { readonly kind: "file"; readonly item: SectionFileItem; readonly x: number; readonly y: number }
   | { readonly kind: "folder"; readonly folder: FolderTreeNode; readonly x: number; readonly y: number };
+
+type DiffScrollAnchor = {
+  readonly atTop: boolean;
+  readonly diffKey: string;
+  readonly filePath: string;
+  readonly offsetPx: number;
+  readonly hunkOldStart: string | null;
+  readonly hunkOffsetPx: number;
+  readonly nextHunkOldStarts: ReadonlyArray<string>;
+  readonly nextDiffKeys: ReadonlyArray<string>;
+  readonly prevDiffKeys: ReadonlyArray<string>;
+  readonly fallbackScrollTop: number;
+};
+
+type TreeScrollAnchor = {
+  readonly atTop: boolean;
+  readonly rowAttr: "fileKey" | "nodeId";
+  readonly rowKey: string;
+  readonly offsetPx: number;
+  readonly nextRows: ReadonlyArray<{ readonly attr: "fileKey" | "nodeId"; readonly key: string }>;
+  readonly prevRows: ReadonlyArray<{ readonly attr: "fileKey" | "nodeId"; readonly key: string }>;
+  readonly fallbackScrollTop: number;
+};
 
 type ShellDom = {
   readonly root: HTMLElement;
@@ -95,7 +119,9 @@ type ClientState = {
   autoCollapsedInitialized: Set<string>;
   folderRenderLimits: Map<string, number>;
   collapsedDiffKeys: Set<string>;
-  tabScrollPositions: Map<string, number>;
+  tabScrollAnchors: Map<string, DiffScrollAnchor>;
+  treeScrollAnchor: TreeScrollAnchor | null;
+  requestedDiffPaths: Set<string>;
   narrowTab: "changes" | "diff";
   sidebarWidthPx: number;
   busy: boolean;
@@ -114,6 +140,8 @@ type ClientState = {
 };
 
 const AUTO_COLLAPSE_FOLDER_THRESHOLD = 50;
+const DIFF_MAX_FILES_PER_SECTION = 100;
+const DIFF_STICKY_HEADER_HEIGHT_PX = 38;
 const AUTO_POLL_MS = 3500;
 const DRAFT_SAVE_DEBOUNCE_MS = 400;
 
@@ -142,7 +170,9 @@ const state: ClientState = {
   autoCollapsedInitialized: new Set(),
   folderRenderLimits: new Map(),
   collapsedDiffKeys: new Set(),
-  tabScrollPositions: new Map(),
+  tabScrollAnchors: new Map(),
+  treeScrollAnchor: null,
+  requestedDiffPaths: new Set(),
   narrowTab: "changes",
   sidebarWidthPx: 340,
   busy: false,
@@ -457,14 +487,326 @@ function scrollToDiffForItem(item: SectionFileItem): boolean {
     0,
     diffScrollEl.scrollTop + (targetRect.top - scrollRect.top),
   );
-  state.tabScrollPositions.set(state.diffTabState.activeTabId, diffScrollEl.scrollTop);
+  saveActiveTabScroll();
   return true;
 }
 
-function saveActiveTabScroll(): void {
-  if (diffScrollEl) {
-    state.tabScrollPositions.set(state.diffTabState.activeTabId, diffScrollEl.scrollTop);
+function captureDiffScrollAnchor(): DiffScrollAnchor | null {
+  const activeTabId = state.diffTabState.activeTabId;
+  // When hidden in narrow mode (`display: none`), clientHeight is 0 and scrollTop reads 0; keep saved anchor.
+  if (!diffScrollEl || diffScrollEl.clientHeight === 0) {
+    return state.tabScrollAnchors.get(activeTabId) ?? null;
   }
+  const cards = [...diffScrollEl.querySelectorAll<HTMLElement>(".diff-card[data-diff-key]")];
+  if (cards.length === 0) {
+    return null;
+  }
+  const scrollRect = diffScrollEl.getBoundingClientRect();
+  let anchorIdx = cards.findIndex((card) => card.getBoundingClientRect().bottom > scrollRect.top + 1);
+  if (anchorIdx === -1) {
+    anchorIdx = cards.length - 1;
+  }
+  const anchorCard = cards[anchorIdx];
+  if (!anchorCard) {
+    return null;
+  }
+  const diffKey = anchorCard.dataset["diffKey"];
+  const filePath = anchorCard.dataset["filePath"];
+  if (!diffKey || !filePath) {
+    return null;
+  }
+  const cardRect = anchorCard.getBoundingClientRect();
+  let hunkOldStart: string | null = null;
+  let hunkOffsetPx = 0;
+  const nextHunkOldStarts: string[] = [];
+  // Mirror Zed's buffer-line anchor when scrolled inside a card so edits to earlier hunks stay stable.
+  if (cardRect.top < scrollRect.top - 4) {
+    const hunks = [...anchorCard.querySelectorAll<HTMLElement>(".diff-hunk[data-old-start]")];
+    const hunkIdx = hunks.findIndex(
+      (h) => h.getBoundingClientRect().bottom > scrollRect.top + DIFF_STICKY_HEADER_HEIGHT_PX,
+    );
+    const activeHunk = hunkIdx !== -1 ? hunks[hunkIdx] : undefined;
+    const oldStart = activeHunk?.dataset["oldStart"];
+    if (activeHunk && oldStart && oldStart !== "0") {
+      hunkOldStart = oldStart;
+      hunkOffsetPx = scrollRect.top - activeHunk.getBoundingClientRect().top;
+      for (let i = hunkIdx + 1; i < hunks.length; i += 1) {
+        const nextStart = hunks[i]?.dataset["oldStart"];
+        if (nextStart && nextStart !== "0") {
+          nextHunkOldStarts.push(nextStart);
+        }
+      }
+    }
+  }
+
+  const nextDiffKeys: string[] = [];
+  for (let i = anchorIdx + 1; i < cards.length; i += 1) {
+    const k = cards[i]?.dataset["diffKey"];
+    if (k) nextDiffKeys.push(k);
+  }
+  const prevDiffKeys: string[] = [];
+  for (let i = anchorIdx - 1; i >= 0; i -= 1) {
+    const k = cards[i]?.dataset["diffKey"];
+    if (k) prevDiffKeys.push(k);
+  }
+  const anchor: DiffScrollAnchor = {
+    atTop: diffScrollEl.scrollTop <= 1,
+    diffKey,
+    filePath,
+    offsetPx: scrollRect.top - cardRect.top,
+    hunkOldStart,
+    hunkOffsetPx,
+    nextHunkOldStarts,
+    nextDiffKeys,
+    prevDiffKeys,
+    fallbackScrollTop: diffScrollEl.scrollTop,
+  };
+  state.tabScrollAnchors.set(activeTabId, anchor);
+  return anchor;
+}
+
+function restoreDiffScrollAnchor(anchor: DiffScrollAnchor | null): void {
+  if (!diffScrollEl || diffScrollEl.clientHeight === 0 || !anchor) {
+    return;
+  }
+  // Mirror Zed's Anchor::Min behavior: stay pinned at top when already scrolled to 0.
+  if (anchor.atTop) {
+    suppressScrollSyncUntil = Date.now() + 250;
+    diffScrollEl.scrollTop = 0;
+    return;
+  }
+  const scrollRect = diffScrollEl.getBoundingClientRect();
+  const scrollToElement = (el: HTMLElement, offsetPx: number, minVisibleTail: number): void => {
+    if (!diffScrollEl) return;
+    const rect = el.getBoundingClientRect();
+    const clampedOffset =
+      offsetPx > 0 ? Math.min(offsetPx, Math.max(0, el.offsetHeight - minVisibleTail)) : offsetPx;
+    suppressScrollSyncUntil = Date.now() + 250;
+    diffScrollEl.scrollTop = Math.max(
+      0,
+      diffScrollEl.scrollTop + (rect.top - scrollRect.top) + clampedOffset,
+    );
+  };
+  const scrollToKey = (key: string, offsetPx: number): boolean => {
+    if (!diffScrollEl) return false;
+    const card = diffScrollEl.querySelector<HTMLElement>(
+      `.diff-card[data-diff-key="${CSS.escape(key)}"]`,
+    );
+    if (!card) return false;
+    scrollToElement(card, offsetPx, DIFF_STICKY_HEADER_HEIGHT_PX);
+    return true;
+  };
+
+  // Prefer the exact hunk inside the anchor card, falling back to next hunk, card top, or neighbor card.
+  const anchorCard = diffScrollEl.querySelector<HTMLElement>(
+    `.diff-card[data-diff-key="${CSS.escape(anchor.diffKey)}"]`,
+  );
+  if (anchorCard) {
+    if (anchor.hunkOldStart) {
+      const exactHunk = anchorCard.querySelector<HTMLElement>(
+        `.diff-hunk[data-old-start="${CSS.escape(anchor.hunkOldStart)}"]`,
+      );
+      if (exactHunk) {
+        scrollToElement(exactHunk, anchor.hunkOffsetPx, 24);
+        return;
+      }
+      for (const nextStart of anchor.nextHunkOldStarts) {
+        const nextHunk = anchorCard.querySelector<HTMLElement>(
+          `.diff-hunk[data-old-start="${CSS.escape(nextStart)}"]`,
+        );
+        if (nextHunk) {
+          scrollToElement(nextHunk, -DIFF_STICKY_HEADER_HEIGHT_PX, 24);
+          return;
+        }
+      }
+    }
+    scrollToElement(anchorCard, anchor.offsetPx, DIFF_STICKY_HEADER_HEIGHT_PX);
+    return;
+  }
+  for (const nextKey of anchor.nextDiffKeys) {
+    if (scrollToKey(nextKey, 0)) {
+      return;
+    }
+  }
+  for (const prevKey of anchor.prevDiffKeys) {
+    if (scrollToKey(prevKey, 0)) {
+      return;
+    }
+  }
+  suppressScrollSyncUntil = Date.now() + 250;
+  diffScrollEl.scrollTop = Math.min(
+    anchor.fallbackScrollTop,
+    Math.max(0, diffScrollEl.scrollHeight - diffScrollEl.clientHeight),
+  );
+}
+
+function saveActiveTabScroll(): void {
+  captureDiffScrollAnchor();
+}
+
+function readTreeRowRef(
+  row: HTMLElement | undefined,
+): { readonly attr: "fileKey" | "nodeId"; readonly key: string } | null {
+  if (!row) return null;
+  const fileKey = row.dataset["fileKey"];
+  if (fileKey) return { attr: "fileKey", key: fileKey };
+  const nodeId = row.dataset["nodeId"];
+  if (nodeId) return { attr: "nodeId", key: nodeId };
+  return null;
+}
+
+function captureTreeScrollAnchor(): TreeScrollAnchor | null {
+  const scroll = shellDom?.treeScrollEl;
+  if (!scroll || scroll.clientHeight === 0) {
+    return state.treeScrollAnchor;
+  }
+  const rows = [...scroll.querySelectorAll<HTMLElement>(".tree-row")];
+  if (rows.length === 0) {
+    return null;
+  }
+  const scrollRect = scroll.getBoundingClientRect();
+  let anchorIdx = rows.findIndex((row) => row.getBoundingClientRect().bottom > scrollRect.top + 1);
+  if (anchorIdx === -1) {
+    anchorIdx = rows.length - 1;
+  }
+  const anchorRow = rows[anchorIdx];
+  const anchorRef = readTreeRowRef(anchorRow);
+  if (!anchorRow || !anchorRef) {
+    return null;
+  }
+  const rowRect = anchorRow.getBoundingClientRect();
+  const nextRows: Array<{ readonly attr: "fileKey" | "nodeId"; readonly key: string }> = [];
+  for (let i = anchorIdx + 1; i < rows.length && nextRows.length < 16; i += 1) {
+    const ref = readTreeRowRef(rows[i]);
+    if (ref) nextRows.push(ref);
+  }
+  const prevRows: Array<{ readonly attr: "fileKey" | "nodeId"; readonly key: string }> = [];
+  for (let i = anchorIdx - 1; i >= 0 && prevRows.length < 16; i -= 1) {
+    const ref = readTreeRowRef(rows[i]);
+    if (ref) prevRows.push(ref);
+  }
+  const anchor: TreeScrollAnchor = {
+    atTop: scroll.scrollTop <= 1,
+    rowAttr: anchorRef.attr,
+    rowKey: anchorRef.key,
+    offsetPx: scrollRect.top - rowRect.top,
+    nextRows,
+    prevRows,
+    fallbackScrollTop: scroll.scrollTop,
+  };
+  state.treeScrollAnchor = anchor;
+  return anchor;
+}
+
+function restoreTreeScrollAnchor(anchor: TreeScrollAnchor | null): void {
+  const scroll = shellDom?.treeScrollEl;
+  if (!scroll || scroll.clientHeight === 0 || !anchor) {
+    return;
+  }
+  if (anchor.atTop) {
+    scroll.scrollTop = 0;
+    return;
+  }
+  const scrollRect = scroll.getBoundingClientRect();
+  const scrollToRef = (
+    ref: { readonly attr: "fileKey" | "nodeId"; readonly key: string },
+    offsetPx: number,
+  ): boolean => {
+    const attrName = ref.attr === "fileKey" ? "data-file-key" : "data-node-id";
+    const row = scroll.querySelector<HTMLElement>(`.tree-row[${attrName}="${CSS.escape(ref.key)}"]`);
+    if (!row) return false;
+    const rowRect = row.getBoundingClientRect();
+    scroll.scrollTop = Math.max(0, scroll.scrollTop + (rowRect.top - scrollRect.top) + offsetPx);
+    return true;
+  };
+
+  if (scrollToRef({ attr: anchor.rowAttr, key: anchor.rowKey }, anchor.offsetPx)) {
+    return;
+  }
+  for (const next of anchor.nextRows) {
+    if (scrollToRef(next, 0)) {
+      return;
+    }
+  }
+  for (const prev of anchor.prevRows) {
+    if (scrollToRef(prev, 0)) {
+      return;
+    }
+  }
+  scroll.scrollTop = Math.min(
+    anchor.fallbackScrollTop,
+    Math.max(0, scroll.scrollHeight - scroll.clientHeight),
+  );
+}
+
+function diffKeyToPath(diffKey: string): string | null {
+  const idx = diffKey.indexOf(":");
+  return idx !== -1 ? diffKey.slice(idx + 1) : null;
+}
+
+function validDiffKeysForStatus(status: RepoStatusPayload): Set<string> {
+  const keys = new Set<string>();
+  for (const entry of status.entries) {
+    if (status.scope === "branch") {
+      keys.add(`branch:${entry.path}`);
+    } else {
+      if (entry.stagedKind !== null) {
+        keys.add(`staged:${entry.path}`);
+      }
+      if (entry.unstagedKind !== null) {
+        keys.add(`unstaged:${entry.path}`);
+      }
+    }
+  }
+  return keys;
+}
+
+function recordRequestedPath(path: string): void {
+  state.requestedDiffPaths.delete(path);
+  state.requestedDiffPaths.add(path);
+  while (state.requestedDiffPaths.size > 40) {
+    const oldest = state.requestedDiffPaths.values().next().value;
+    if (oldest === undefined) break;
+    state.requestedDiffPaths.delete(oldest);
+  }
+}
+
+function collectPinnedDiffPaths(statusEntries?: ReadonlyArray<StatusEntry>): ReadonlyArray<string> {
+  const validPaths = statusEntries ? new Set(statusEntries.map((e) => e.path)) : null;
+  if (validPaths) {
+    for (const p of [...state.requestedDiffPaths]) {
+      if (!validPaths.has(p)) {
+        state.requestedDiffPaths.delete(p);
+      }
+    }
+  }
+
+  const out = new Set<string>();
+  const addIfValid = (p: string | null | undefined): void => {
+    if (!p) return;
+    if (validPaths && !validPaths.has(p)) return;
+    out.add(p);
+  };
+
+  for (const tab of state.diffTabState.tabs) {
+    if (tab.kind === "file") {
+      addIfValid(tab.path);
+    }
+  }
+  const activeAnchor = captureDiffScrollAnchor();
+  addIfValid(activeAnchor?.filePath);
+  // Pin immediate neighbor cards so staging the active card keeps its scroll fallback fetched.
+  for (const nextKey of activeAnchor?.nextDiffKeys.slice(0, 2) ?? []) {
+    addIfValid(diffKeyToPath(nextKey));
+  }
+  for (const prevKey of activeAnchor?.prevDiffKeys.slice(0, 1) ?? []) {
+    addIfValid(diffKeyToPath(prevKey));
+  }
+  addIfValid(pendingScrollItem?.path);
+  for (const p of state.requestedDiffPaths) {
+    addIfValid(p);
+  }
+  return [...out];
 }
 
 function navigateHunk(delta: -1 | 1): void {
@@ -629,12 +971,14 @@ async function loadDiffsOnly(repoPath: string): Promise<void> {
   state.loadingDiffs = true;
   renderDiffRegion({ preserveScroll: true });
   try {
+    const includePaths = collectPinnedDiffPaths(state.status?.entries);
     const diffRes = await callTool<ProjectDiffsResponse>("app_get_diff", {
       repoPath,
       scope: state.scope,
       baseBranch: state.baseBranch,
+      ...(includePaths.length > 0 ? { includePaths } : {}),
       maxLinesPerFile: 400,
-      maxFiles: 50,
+      maxFiles: DIFF_MAX_FILES_PER_SECTION,
     });
     if (state.activeRepo !== repoPath) {
       return;
@@ -741,7 +1085,9 @@ async function refreshRepo(repoPath?: string, silent = false): Promise<void> {
       state.status = null;
       state.diffs = [];
       state.diffTabState = createInitialDiffTabs(state.scope, state.baseBranch);
-      state.tabScrollPositions.clear();
+      state.tabScrollAnchors.clear();
+      state.treeScrollAnchor = null;
+      state.requestedDiffPaths.clear();
       pendingScrollItem = null;
       fileJumpSeq += 1;
       state.folderRenderLimits.clear();
@@ -756,9 +1102,12 @@ async function refreshRepo(repoPath?: string, silent = false): Promise<void> {
     state.confirmRestoreKey = null;
     state.confirmDiscardHunkId = null;
     state.contextMenu = null;
-    renderAll({ preserveDiffScroll: !switchingRepo });
+    if (switchingRepo || state.status === null) {
+      renderAll({ preserveDiffScroll: false });
+    }
   }
 
+  let refreshedOk = false;
   try {
     const status = await callTool<RepoStatusPayload>("app_get_status", {
       repoPath: target,
@@ -810,29 +1159,40 @@ async function refreshRepo(repoPath?: string, silent = false): Promise<void> {
       );
     }
 
-    if (!silent) {
-      renderAll({ preserveDiffScroll: !switchingRepo && !wasUnloaded });
+    // Only render intermediate tree on initial load/switch; in-place refreshes wait for fresh diffs
+    // so status and diffs update atomically without clamping scroll position mid-mutation.
+    if (!silent && (switchingRepo || wasUnloaded)) {
+      renderAll({ preserveDiffScroll: false });
     }
 
+    const includePaths = collectPinnedDiffPaths(status.entries);
     const diffRes = await callTool<ProjectDiffsResponse>("app_get_diff", {
       repoPath: status.repoPath,
       scope: state.scope,
       baseBranch: status.baseBranch,
+      ...(includePaths.length > 0 ? { includePaths } : {}),
       maxLinesPerFile: 400,
-      maxFiles: 50,
+      maxFiles: DIFF_MAX_FILES_PER_SECTION,
     });
     if (seq !== refreshSeq) {
       return;
     }
-    if (wasUnloaded && state.diffs.length > 0) {
-      const fetchedKeys = new Set(diffRes.diffs.map((d) => d.key));
-      const preserved = state.diffs.filter((d) => !fetchedKeys.has(d.key));
-      state.diffs = preserved.length > 0 ? [...diffRes.diffs, ...preserved] : diffRes.diffs;
-    } else {
-      state.diffs = diffRes.diffs;
-    }
+    const fetchedKeys = new Set(diffRes.diffs.map((d) => d.key));
+    const validKeys = validDiffKeysForStatus(status);
+    const openFilePaths = new Set(
+      state.diffTabState.tabs.filter((t) => t.kind === "file").map((t) => t.path),
+    );
+    // Preserve valid on-demand diffs loaded while this refresh was in flight.
+    const preserved = state.diffs.filter(
+      (d) =>
+        !fetchedKeys.has(d.key) &&
+        validKeys.has(d.key) &&
+        (wasUnloaded || state.requestedDiffPaths.has(d.path) || openFilePaths.has(d.path)),
+    );
+    state.diffs = preserved.length > 0 ? [...diffRes.diffs, ...preserved] : diffRes.diffs;
     state.totalDiffFiles = diffRes.totalDiffFiles;
     state.omittedFiles = diffRes.omittedFiles;
+    refreshedOk = true;
 
     try {
       const fp = await callTool<{ readonly fingerprint: string }>("app_get_fingerprint", {
@@ -845,18 +1205,20 @@ async function refreshRepo(repoPath?: string, silent = false): Promise<void> {
       // Ignore fingerprint failure.
     }
   } catch (err) {
-    if (seq === refreshSeq) {
+    if (seq === refreshSeq && !silent) {
       state.errorMessage = err instanceof Error ? err.message : String(err);
     }
   } finally {
     if (seq === refreshSeq) {
       state.busy = false;
       state.loadingDiffs = false;
-      renderAll({ preserveDiffScroll: !switchingRepo && pendingScrollItem === null, silent });
-      if (pendingScrollItem) {
-        const jumpTarget = pendingScrollItem;
-        if (scrollToDiffForItem(jumpTarget)) {
-          pendingScrollItem = null;
+      if (refreshedOk || !silent) {
+        renderAll({ preserveDiffScroll: !switchingRepo && pendingScrollItem === null, silent });
+        if (pendingScrollItem) {
+          const jumpTarget = pendingScrollItem;
+          if (scrollToDiffForItem(jumpTarget)) {
+            pendingScrollItem = null;
+          }
         }
       }
     }
@@ -931,6 +1293,7 @@ async function openFileInHost(relPath: string, _line?: number): Promise<void> {
 
 function openFileInSectionTab(item: SectionFileItem, explicitTab?: DiffTab): void {
   saveActiveTabScroll();
+  recordRequestedPath(item.path);
   const targetTab =
     explicitTab ??
     resolveFileClickTab(state.scope, item, state.status?.baseBranch ?? state.baseBranch);
@@ -1022,6 +1385,7 @@ function openFileInSectionTab(item: SectionFileItem, explicitTab?: DiffTab): voi
 
 function openSingleFileTab(item: SectionFileItem, pin = false): void {
   saveActiveTabScroll();
+  recordRequestedPath(item.path);
   const section: "staged" | "unstaged" | "branch" =
     state.scope === "branch"
       ? "branch"
@@ -1549,10 +1913,18 @@ function renderOverlay(): void {
 }
 
 function setNarrowTab(tab: "changes" | "diff"): void {
+  if (state.narrowTab === "diff" && tab === "changes") {
+    saveActiveTabScroll();
+  } else if (state.narrowTab === "changes" && tab === "diff") {
+    captureTreeScrollAnchor();
+  }
   state.narrowTab = tab;
   const dom = ensureShellDom();
   if (dom) {
     dom.root.dataset["narrowTab"] = tab;
+  }
+  if (tab === "changes") {
+    restoreTreeScrollAnchor(state.treeScrollAnchor);
   }
 }
 
@@ -1570,7 +1942,7 @@ function buildDiffCallbacks(orderedDiffs: ReadonlyArray<FileDiff>): DiffCallback
     },
     onCloseTab: (tabId) => {
       saveActiveTabScroll();
-      state.tabScrollPositions.delete(tabId);
+      state.tabScrollAnchors.delete(tabId);
       state.diffTabState = closeDiffTab(
         state.diffTabState,
         tabId,
@@ -1658,6 +2030,7 @@ function buildDiffCallbacks(orderedDiffs: ReadonlyArray<FileDiff>): DiffCallback
       }),
     onLoadFullDiff: (diff) => {
       if (!state.activeRepo) return;
+      recordRequestedPath(diff.path);
       state.loadingFullKey = diff.key;
       renderDiffRegion({ preserveScroll: true });
       void callTool<ProjectDiffsResponse>("app_get_diff", {
@@ -1827,7 +2200,7 @@ function renderDiffRegion(options: {
     return;
   }
 
-  const prevScrollTop = options.preserveScroll && diffScrollEl ? diffScrollEl.scrollTop : 0;
+  const preservedAnchor = options.preserveScroll ? captureDiffScrollAnchor() : null;
   const sections = computeSections();
   syncBranchTabLabel();
   const tabs = state.diffTabState.tabs;
@@ -1866,11 +2239,11 @@ function renderDiffRegion(options: {
     buildDiffCallbacks(orderedDiffs),
   );
 
-  const restoredScroll = options.restoreTabScroll
-    ? (state.tabScrollPositions.get(state.diffTabState.activeTabId) ?? 0)
-    : prevScrollTop;
-  if ((options.preserveScroll || options.restoreTabScroll) && restoredScroll > 0) {
-    diffScrollEl.scrollTop = restoredScroll;
+  const anchorToRestore = options.restoreTabScroll
+    ? (state.tabScrollAnchors.get(state.diffTabState.activeTabId) ?? null)
+    : preservedAnchor;
+  if (options.preserveScroll || options.restoreTabScroll) {
+    restoreDiffScrollAnchor(anchorToRestore);
   }
   setupScrollSync(diffScrollEl);
 }
@@ -1936,7 +2309,8 @@ function buildTreeCallbacks(sections: ReadonlyArray<SectionGroup>): TreeCallback
       state.scope = scope;
       state.baseBranch = baseBranch;
       state.diffTabState = createInitialDiffTabs(scope, baseBranch);
-      state.tabScrollPositions.clear();
+      state.tabScrollAnchors.clear();
+      state.treeScrollAnchor = null;
       pendingScrollItem = null;
       fileJumpSeq += 1;
       void persistPrefs();
@@ -2112,10 +2486,12 @@ function renderChangesHeaderRegion(allowSkipIfPopoverOpen = false): void {
 function renderChangesTreeRegion(): void {
   const dom = ensureShellDom();
   if (!dom || !state.status) return;
+  const anchor = captureTreeScrollAnchor();
   const sections = computeSections();
   const treeState = buildTreeRenderState(sections);
   if (!treeState) return;
   renderChangesTree(dom.treeScrollEl, treeState, buildTreeCallbacks(sections));
+  restoreTreeScrollAnchor(anchor);
 }
 
 function renderChangesFooterRegion(): void {
@@ -2130,6 +2506,7 @@ function renderChangesFooterRegion(): void {
 function renderChangesRegion(allowSkipHeaderPopover = false): void {
   const dom = ensureShellDom();
   if (!dom || !state.status) return;
+  const treeAnchor = captureTreeScrollAnchor();
   const sections = computeSections();
   const treeState = buildTreeRenderState(sections);
   if (!treeState) return;
@@ -2138,6 +2515,7 @@ function renderChangesRegion(allowSkipHeaderPopover = false): void {
     renderChangesHeader(dom.headerSlot, treeState, callbacks);
   }
   renderChangesTree(dom.treeScrollEl, treeState, callbacks);
+  restoreTreeScrollAnchor(treeAnchor);
   renderChangesFooter(dom.footerSlot, treeState, callbacks);
 }
 
@@ -2262,6 +2640,20 @@ window.setInterval(() => {
 app.ontoolresult = (result) => {
   try {
     const payload = extractStructured<BootstrapPayload>(result);
+    // Preserve open tabs, diffs, and scroll if host re-delivers tool result for the active repo.
+    if (
+      payload.activeRepo !== null &&
+      payload.activeRepo === state.activeRepo &&
+      state.status !== null
+    ) {
+      if (payload.repos.length > 0) {
+        state.repos = payload.repos;
+        state.hydratingRepos = false;
+        renderRepoBar();
+      }
+      void refreshRepo(payload.activeRepo, true);
+      return;
+    }
     state.repos = payload.repos;
     applyPrefs(payload.prefs);
     state.activeRepo = payload.activeRepo;

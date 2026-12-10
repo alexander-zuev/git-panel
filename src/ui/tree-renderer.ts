@@ -716,7 +716,7 @@ export function renderChangesTree(
     );
     if (next) {
       next.tabIndex = 0;
-      next.focus();
+      next.focus({ preventScroll: true });
     }
   } else if (focusedNodeId) {
     const next = scroll.querySelector<HTMLElement>(
@@ -724,7 +724,7 @@ export function renderChangesTree(
     );
     if (next) {
       next.tabIndex = 0;
-      next.focus();
+      next.focus({ preventScroll: true });
     }
   }
 }

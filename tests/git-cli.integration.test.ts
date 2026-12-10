@@ -221,4 +221,53 @@ describe("git-cli integration (real temporary repos)", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("gives staged and unstaged independent maxFiles budgets and pins includePaths", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "git-diff-tree-budget-"));
+    try {
+      await git(dir, ["init", "-b", "main"]);
+      await git(dir, ["config", "user.name", "Test User"]);
+      await git(dir, ["config", "user.email", "test@example.com"]);
+
+      const trackedNames = ["a.ts", "b.ts", "c.ts", "d.ts", "e.ts", "f.ts"];
+      for (const name of trackedNames) {
+        await writeFile(join(dir, name), `export const v = "${name}-v1";\n`, "utf8");
+      }
+      await stagePaths(dir, trackedNames);
+      await git(dir, ["commit", "-m", "init"]);
+
+      // Stage 3 modified files so staged exceeds maxFiles=2.
+      for (const name of ["a.ts", "b.ts", "c.ts"]) {
+        await writeFile(join(dir, name), `export const v = "${name}-staged";\n`, "utf8");
+      }
+      await stagePaths(dir, ["a.ts", "b.ts", "c.ts"]);
+
+      // Leave 3 tracked files + 1 untracked file unstaged so unstaged also exceeds maxFiles=2.
+      for (const name of ["d.ts", "e.ts", "f.ts"]) {
+        await writeFile(join(dir, name), `export const v = "${name}-unstaged";\n`, "utf8");
+      }
+      await writeFile(join(dir, "z-untracked.ts"), "export const z = 1;\n", "utf8");
+
+      const res = await getProjectDiffs(dir, {
+        scope: "uncommitted",
+        baseBranch: null,
+        maxLinesPerFile: 200,
+        maxFiles: 2,
+        includePaths: ["c.ts", "f.ts", "z-untracked.ts"],
+      });
+
+      const stagedPaths = res.diffs.filter((d) => d.section === "staged").map((d) => d.path);
+      const unstagedPaths = res.diffs.filter((d) => d.section === "unstaged").map((d) => d.path);
+
+      assert.equal(stagedPaths.length, 2, "staged receives its own maxFiles budget");
+      assert.ok(stagedPaths.includes("c.ts"), "pinned staged file stays included");
+      assert.equal(unstagedPaths.length, 2, "unstaged receives its own maxFiles budget");
+      assert.ok(unstagedPaths.includes("f.ts"), "pinned tracked unstaged file stays included");
+      assert.ok(unstagedPaths.includes("z-untracked.ts"), "pinned untracked file stays included");
+      assert.equal(res.totalDiffFiles, 7);
+      assert.equal(res.omittedFiles, 3);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });
