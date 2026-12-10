@@ -145,7 +145,7 @@ const DIFF_STICKY_HEADER_HEIGHT_PX = 38;
 const AUTO_POLL_MS = 3500;
 const DRAFT_SAVE_DEBOUNCE_MS = 400;
 
-const app = new App({ name: "Git Panel", version: "1.1.0" }, {});
+const app = new App({ name: "Git Panel", version: "1.1.1" }, {});
 
 const state: ClientState = {
   repos: [],

@@ -101,7 +101,7 @@ async function main(): Promise<void> {
   const prefsStore = createPrefsStore(config.dataDir);
 
   const server = new McpServer(
-    { name: "git-panel", version: "1.1.0" },
+    { name: "git-panel", version: "1.1.1" },
     { capabilities: { resources: {}, tools: {} } },
   );
 

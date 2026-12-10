@@ -38496,7 +38496,7 @@ async function main() {
   const config2 = parseConfig(process.argv.slice(2), process.env);
   const prefsStore = createPrefsStore(config2.dataDir);
   const server = new McpServer(
-    { name: "git-panel", version: "1.1.0" },
+    { name: "git-panel", version: "1.1.1" },
     { capabilities: { resources: {}, tools: {} } }
   );
   server.registerResource(
