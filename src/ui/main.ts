@@ -144,8 +144,10 @@ const DIFF_MAX_FILES_PER_SECTION = 100;
 const DIFF_STICKY_HEADER_HEIGHT_PX = 38;
 const AUTO_POLL_MS = 3500;
 const DRAFT_SAVE_DEBOUNCE_MS = 400;
+// Antigravity caps concurrent MCP App tools/call requests at 4 per view.
+const MAX_CONCURRENT_TOOL_CALLS = 3;
 
-const app = new App({ name: "Git Panel", version: "1.1.1" }, {});
+const app = new App({ name: "Git Panel", version: "1.1.2" }, {});
 
 const state: ClientState = {
   repos: [],
@@ -199,6 +201,10 @@ let fileJumpSeq = 0;
 let pendingScrollItem: SectionFileItem | null = null;
 let draftSaveTimer: number | null = null;
 let refreshOpenRepoPopoverList: (() => void) | null = null;
+let prefsSaveInFlight = false;
+let prefsSavePending = false;
+let fingerprintPollInFlight = false;
+const activeToolCalls = new Set<Promise<void>>();
 
 function prefersReducedMotion(): boolean {
   return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -224,7 +230,20 @@ function extractStructured<T>(result: {
 }
 
 async function callTool<T>(name: string, args: Record<string, unknown>): Promise<T> {
-  const res = await app.callServerTool({ name, arguments: args });
+  while (activeToolCalls.size >= MAX_CONCURRENT_TOOL_CALLS) {
+    await Promise.race(activeToolCalls);
+  }
+  const callPromise = app.callServerTool({ name, arguments: args });
+  const settled: Promise<void> = callPromise.then(
+    () => {
+      activeToolCalls.delete(settled);
+    },
+    () => {
+      activeToolCalls.delete(settled);
+    },
+  );
+  activeToolCalls.add(settled);
+  const res = await callPromise;
   return extractStructured<T>(res);
 }
 
@@ -255,20 +274,33 @@ function schedulePersistDrafts(): void {
 }
 
 async function persistPrefs(): Promise<void> {
+  if (prefsSaveInFlight) {
+    prefsSavePending = true;
+    return;
+  }
+  prefsSaveInFlight = true;
   try {
-    await callTool("app_save_prefs", {
-      view: state.view,
-      groupBy: state.groupBy,
-      diffStyle: state.diffStyle,
-      scope: state.scope,
-      activeRepo: state.activeRepo,
-      baseBranch: state.baseBranch,
-      collapsedSections: [...state.collapsedSections],
-      collapsedDirs: [...state.collapsedDirs],
-      commitDrafts: state.commitDrafts,
-    });
-  } catch {
-    // Non-fatal: UI still operates with in-memory prefs.
+    do {
+      prefsSavePending = false;
+      try {
+        await callTool("app_save_prefs", {
+          view: state.view,
+          groupBy: state.groupBy,
+          diffStyle: state.diffStyle,
+          scope: state.scope,
+          activeRepo: state.activeRepo,
+          baseBranch: state.baseBranch,
+          collapsedSections: [...state.collapsedSections],
+          collapsedDirs: [...state.collapsedDirs],
+          commitDrafts: state.commitDrafts,
+        });
+      } catch {
+        // Non-fatal: continue loop if newer state arrived, otherwise keep in-memory prefs.
+      }
+    } while (prefsSavePending);
+  } finally {
+    prefsSavePending = false;
+    prefsSaveInFlight = false;
   }
 }
 
@@ -1266,13 +1298,34 @@ function cycleRepo(delta: -1 | 1): void {
   }
 }
 
+function toFileUri(repoRoot: string, relPath: string): string {
+  const normalizedRoot = repoRoot.replace(/\\/g, "/").replace(/\/+$/, "");
+  const normalizedRel = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
+  const fullPath = `${normalizedRoot}/${normalizedRel}`;
+  const isUnc = fullPath.startsWith("//");
+  const segments = fullPath.split("/");
+  const encoded = segments
+    .map((segment, index) => {
+      if (index === 0 && /^[A-Za-z]:$/.test(segment)) {
+        return segment;
+      }
+      if (isUnc && index === 2 && /^[A-Za-z0-9._$-]+$/.test(segment)) {
+        return segment;
+      }
+      return encodeURIComponent(segment);
+    })
+    .join("/");
+  if (encoded.startsWith("//")) {
+    return `file:${encoded}`;
+  }
+  return encoded.startsWith("/") ? `file://${encoded}` : `file:///${encoded}`;
+}
+
 async function openFileInHost(relPath: string, _line?: number): Promise<void> {
   if (!state.activeRepo) {
     return;
   }
-  const fullPath = `${state.activeRepo.replace(/\/$/, "")}/${relPath}`;
-  const encodedPath = fullPath.split("/").map(encodeURIComponent).join("/");
-  const uri = `file://${encodedPath}`;
+  const uri = toFileUri(state.activeRepo, relPath);
   try {
     const res = await app.request(
       {
@@ -1285,8 +1338,12 @@ async function openFileInHost(relPath: string, _line?: number): Promise<void> {
       state.errorMessage = `Open File tab is only available in side-pane conversations (${relPath}).`;
       renderBanner();
     }
-  } catch {
-    state.errorMessage = `Open File tab is only available in side-pane conversations (${relPath}).`;
+  } catch (err) {
+    const isUnsupported =
+      typeof err === "object" && err !== null && "code" in err && err.code === -32601;
+    state.errorMessage = isUnsupported
+      ? `Open File tab is only available in side-pane conversations (${relPath}).`
+      : `Could not open ${relPath}: ${err instanceof Error ? err.message : String(err)}`;
     renderBanner();
   }
 }
@@ -1643,7 +1700,13 @@ function buildRepoSwitcherBar(): HTMLElement {
     }
 
     const trimmed = query.trim();
-    if (trimmed.startsWith("/") || trimmed.startsWith("~/")) {
+    const isDirectRepoPath =
+      trimmed.startsWith("/") ||
+      trimmed.startsWith("~/") ||
+      trimmed.startsWith("~\\") ||
+      trimmed.startsWith("\\\\") ||
+      /^[A-Za-z]:[\\/]/.test(trimmed);
+    if (isDirectRepoPath) {
       const openCustom = document.createElement("button");
       openCustom.type = "button";
       openCustom.className = "repo-option";
@@ -2614,25 +2677,35 @@ window.setInterval(() => {
     document.visibilityState !== "visible" ||
     state.busy ||
     state.loadingDiffs ||
+    fingerprintPollInFlight ||
     !state.activeRepo
   ) {
     return;
   }
   const repo = state.activeRepo;
+  const pollSeq = refreshSeq;
+  fingerprintPollInFlight = true;
   void callTool<{ readonly fingerprint: string }>("app_get_fingerprint", { repoPath: repo })
     .then((res) => {
-      if (state.activeRepo !== repo) {
+      if (
+        state.activeRepo !== repo ||
+        state.busy ||
+        state.loadingDiffs ||
+        refreshSeq !== pollSeq
+      ) {
         return;
       }
       if (state.lastFingerprint !== null && state.lastFingerprint !== res.fingerprint) {
         state.lastFingerprint = res.fingerprint;
-        void refreshRepo(repo, true);
-      } else {
-        state.lastFingerprint = res.fingerprint;
+        return refreshRepo(repo, true);
       }
+      state.lastFingerprint = res.fingerprint;
     })
     .catch(() => {
       // Ignore transient poll errors.
+    })
+    .finally(() => {
+      fingerprintPollInFlight = false;
     });
 }, AUTO_POLL_MS);
 
@@ -2646,12 +2719,18 @@ app.ontoolresult = (result) => {
       payload.activeRepo === state.activeRepo &&
       state.status !== null
     ) {
+      const scopeChanged = payload.prefs.scope !== state.scope;
+      if (scopeChanged) {
+        state.scope = payload.prefs.scope;
+        state.baseBranch = payload.prefs.baseBranch;
+        state.diffTabState = createInitialDiffTabs(payload.prefs.scope, payload.prefs.baseBranch);
+      }
       if (payload.repos.length > 0) {
         state.repos = payload.repos;
         state.hydratingRepos = false;
         renderRepoBar();
       }
-      void refreshRepo(payload.activeRepo, true);
+      void refreshRepo(payload.activeRepo, !scopeChanged);
       return;
     }
     state.repos = payload.repos;
@@ -2680,6 +2759,14 @@ app.ontoolresult = (result) => {
     state.errorMessage = err instanceof Error ? err.message : String(err);
     renderAll({ preserveDiffScroll: false });
   }
+};
+
+app.ontoolcancelled = ({ reason }) => {
+  state.hydratingRepos = false;
+  state.busy = false;
+  state.loadingDiffs = false;
+  state.errorMessage = reason ? `Git Panel cancelled: ${reason}` : "Git Panel request cancelled.";
+  renderAll({ preserveDiffScroll: true });
 };
 
 app.onhostcontextchanged = (ctx) => {

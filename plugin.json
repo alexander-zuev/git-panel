@@ -1,18 +1,29 @@
 {
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "git-panel",
   "displayName": "Git Panel",
-  "version": "1.1.1",
-  "description": "Zed-style Git panel and stacked project diff for Antigravity with collapsible Staged/Unstaged grouping, compact directory tree, word-level diffs, and file or hunk staging.",
+  "version": "1.1.2",
+  "description": "Zed-style Git panel and stacked project diff with Staged/Unstaged tree grouping, word-level syntax diffs, hunk staging, and worktree switching.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open Git Panel for the active repository",
+    "Show staged and unstaged changes in Git Panel",
+    "Open Git Panel to review the branch diff against main"
+  ],
   "author": {
     "name": "Alexander Zuev",
     "url": "https://github.com/alexander-zuev"
   },
   "homepage": "https://github.com/alexander-zuev/git-panel",
   "repository": "https://github.com/alexander-zuev/git-panel",
-  "logo": "assets/logo.svg",
-  "suggestedPrompts": [
-    "Open Git Panel for the active repository",
-    "Inspect staged and unstaged changes grouped as a directory tree",
-    "Review the stacked project diff across modified files"
+  "license": "MIT",
+  "keywords": [
+    "git",
+    "diff",
+    "version-control",
+    "worktree",
+    "staging",
+    "mcp-app",
+    "zed"
   ]
 }
