@@ -7258,8 +7258,16 @@ var require_dist = __commonJS({
 // src/server/mcp-server.ts
 import { readFile as readFile3 } from "node:fs/promises";
 import { homedir as homedir2 } from "node:os";
-import { basename as basename2, dirname as dirname2, join as join3 } from "node:path";
+import { basename as basename2, delimiter, dirname as dirname2, join as join3 } from "node:path";
 import { fileURLToPath } from "node:url";
+
+// node_modules/.pnpm/@modelcontextprotocol+ext-apps@2.0.4_@modelcontextprotocol+client@2.4.0_@modelcontextprotocol+core@2.4.0_zod@4.6.7/node_modules/@modelcontextprotocol/ext-apps/dist/src/server/index.js
+var L = "text/html;profile=mcp-app";
+var W = "io.modelcontextprotocol/ui";
+function H(B) {
+  if (!B) return;
+  return B.extensions?.[W];
+}
 
 // node_modules/.pnpm/zod@4.6.7/node_modules/zod/v3/helpers/util.js
 var util;
@@ -12903,8 +12911,8 @@ function emoji() {
 }
 var ipv4 = /^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])$/;
 var ipv6 = /^(([0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,7}:|([0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,5}(:[0-9a-fA-F]{1,4}){1,2}|([0-9a-fA-F]{1,4}:){1,4}(:[0-9a-fA-F]{1,4}){1,3}|([0-9a-fA-F]{1,4}:){1,3}(:[0-9a-fA-F]{1,4}){1,4}|([0-9a-fA-F]{1,4}:){1,2}(:[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:((:[0-9a-fA-F]{1,4}){1,6})|:((:[0-9a-fA-F]{1,4}){1,7}|:))$/;
-var mac = (delimiter) => {
-  const escapedDelim = escapeRegex(delimiter ?? ":");
+var mac = (delimiter2) => {
+  const escapedDelim = escapeRegex(delimiter2 ?? ":");
   return new RegExp(`^(?:[0-9A-F]{2}${escapedDelim}){5}[0-9A-F]{2}$|^(?:[0-9a-f]{2}${escapedDelim}){5}[0-9a-f]{2}$`);
 };
 var cidrv4 = /^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])\/([0-9]|[1-2][0-9]|3[0-2])$/;
@@ -37412,7 +37420,7 @@ function mergeStatusWithStats(rawEntries, stagedStats, unstagedStats, untrackedS
 
 // src/domain/parse-worktree.ts
 function parseWorktreeListPorcelain(raw) {
-  const blocks = raw.split(/\n\n+/).map((b) => b.trim()).filter((b) => b.length > 0);
+  const blocks = raw.split(/(?:\r?\n){2,}/).map((b) => b.trim()).filter((b) => b.length > 0);
   const out = [];
   for (const block of blocks) {
     let path = "";
@@ -37421,7 +37429,7 @@ function parseWorktreeListPorcelain(raw) {
     let detached = false;
     let prunable = false;
     let bare = false;
-    for (const line of block.split("\n")) {
+    for (const line of block.split(/\r?\n/)) {
       if (line.startsWith("worktree ")) {
         path = line.slice("worktree ".length).trim();
       } else if (line.startsWith("HEAD ")) {
@@ -37533,6 +37541,17 @@ var InvalidRepoPathError = class extends Error {
     this.unsafePath = unsafePath;
   }
 };
+var InvalidGitRefError = class extends Error {
+  _tag = "InvalidGitRefError";
+  unsafeRef;
+  constructor(unsafeRef) {
+    super(`Invalid Git ref: ${unsafeRef}`);
+    this.unsafeRef = unsafeRef;
+  }
+};
+function isSafeGitRef(ref) {
+  return ref.length > 0 && !ref.startsWith("-") && !/[\x00-\x20\x7f]/.test(ref) && !ref.includes("..") && !ref.includes("@{");
+}
 async function runGit(repoPath, args) {
   try {
     const result = await execFileAsync("git", [...args], {
@@ -37553,16 +37572,17 @@ async function runGit(repoPath, args) {
   }
 }
 async function resolveRepoDirs(candidatePath) {
-  const expanded = candidatePath.startsWith("~/") ? join(homedir(), candidatePath.slice(2)) : candidatePath;
+  const expanded = candidatePath.startsWith("~/") || candidatePath.startsWith("~\\") ? join(homedir(), candidatePath.slice(2)) : candidatePath;
   const absolute = resolve(expanded);
   try {
     const out = await runGit(absolute, ["rev-parse", "--show-toplevel", "--git-dir"]);
-    const lines = out.trim().split("\n");
-    const root = lines[0]?.trim() ?? "";
+    const lines = out.trim().split(/\r?\n/);
+    const rawRoot = lines[0]?.trim() ?? "";
     const rawGitDir = lines[1]?.trim() ?? "";
-    if (!root) {
+    if (!rawRoot) {
       throw new RepoNotFoundError(candidatePath);
     }
+    const root = resolve(rawRoot);
     const gitDir = rawGitDir ? resolve(absolute, rawGitDir) : join(root, ".git");
     return { root, gitDir };
   } catch (err) {
@@ -37659,7 +37679,7 @@ async function listBaseBranchCandidates(repoRoot, currentHead) {
   const seen = /* @__PURE__ */ new Set();
   const pushUnique = (ref) => {
     const cleaned = ref.trim();
-    if (cleaned && cleaned !== currentHead && !seen.has(cleaned)) {
+    if (isSafeGitRef(cleaned) && cleaned !== currentHead && !seen.has(cleaned)) {
       seen.add(cleaned);
       candidates.push(cleaned);
     }
@@ -37680,7 +37700,7 @@ async function listBaseBranchCandidates(repoRoot, currentHead) {
     pushUnique(stripped);
     pushUnique(originHead);
   }
-  const allRefs = refsRes.status === "fulfilled" ? refsRes.value.split("\n").map((line) => line.trim()).filter((line) => line.length > 0 && line !== "origin/HEAD") : [];
+  const allRefs = refsRes.status === "fulfilled" ? refsRes.value.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0 && line !== "origin/HEAD") : [];
   const refSet = new Set(allRefs);
   for (const common of ["main", "master", "develop", "origin/main", "origin/master"]) {
     if (refSet.has(common)) {
@@ -37714,10 +37734,13 @@ async function getRepoStatus(repoPath, scope, requestedBaseBranch = null) {
   if (scope === "branch") {
     resolvedBase = requestedBaseBranch && baseBranches.includes(requestedBaseBranch) ? requestedBaseBranch : baseBranches[0] ?? null;
     if (resolvedBase && !parsed.branch.unborn) {
+      if (!isSafeGitRef(resolvedBase)) {
+        throw new InvalidGitRefError(resolvedBase);
+      }
       const range = `${resolvedBase}...HEAD`;
       const [nameStatusRaw, numstatRaw] = await Promise.all([
-        runGit(root, ["diff", "--name-status", "-z", range]),
-        runGit(root, ["diff", "--numstat", "-z", range])
+        runGit(root, ["diff", "--name-status", "-z", range, "--"]),
+        runGit(root, ["diff", "--numstat", "-z", range, "--"])
       ]);
       const branchStats = parseNumstatZ(numstatRaw);
       entries = parseBranchNameStatusZ(nameStatusRaw, branchStats);
@@ -37868,6 +37891,9 @@ async function getProjectDiffs(repoPath, options) {
       return { diffs: [], totalDiffFiles: 0, omittedFiles: 0 };
     }
     let resolvedBase = options.baseBranch;
+    if (resolvedBase && !isSafeGitRef(resolvedBase)) {
+      throw new InvalidGitRefError(resolvedBase);
+    }
     if (!resolvedBase) {
       const baseBranches = await listBaseBranchCandidates(root, parsedBranch.branch.head);
       resolvedBase = baseBranches[0] ?? null;
@@ -37875,11 +37901,15 @@ async function getProjectDiffs(repoPath, options) {
     if (!resolvedBase) {
       return { diffs: [], totalDiffFiles: 0, omittedFiles: 0 };
     }
+    if (!isSafeGitRef(resolvedBase)) {
+      throw new InvalidGitRefError(resolvedBase);
+    }
     const nameStatusRaw = await runGit(root, [
       "diff",
       "--name-status",
       "-z",
-      `${resolvedBase}...HEAD`
+      `${resolvedBase}...HEAD`,
+      "--"
     ]);
     const branchEntries = parseBranchNameStatusZ(nameStatusRaw, /* @__PURE__ */ new Map());
     const kindByPath = /* @__PURE__ */ new Map();
@@ -38195,7 +38225,7 @@ async function resolveScanDirs(extraScanDirs) {
   const dirs = /* @__PURE__ */ new Set();
   const home = homedir();
   for (const dir of extraScanDirs) {
-    const expanded = dir.startsWith("~/") ? join(home, dir.slice(2)) : dir;
+    const expanded = dir.startsWith("~/") || dir.startsWith("~\\") ? join(home, dir.slice(2)) : dir;
     dirs.add(resolve(expanded));
   }
   for (const sub of DEFAULT_SCAN_SUBDIRS) {
@@ -38278,7 +38308,7 @@ async function inspectRepoWithWorktrees(repoDir, workspaceRootSet, recentRepos) 
     const baseProject = basename(repoDir);
     const out = await runGit(repoDir, ["worktree", "list", "--porcelain"]);
     const worktrees = parseWorktreeListPorcelain(out);
-    const mainWorktreePath = worktrees[0]?.path ?? repoDir;
+    const mainWorktreePath = worktrees[0]?.path ? resolve(worktrees[0].path) : resolve(repoDir);
     const mainProjectName = basename(mainWorktreePath);
     const validWorktrees = worktrees.filter((wt) => !wt.prunable && !wt.bare);
     const descriptors = await mapWithConcurrency(
@@ -38286,20 +38316,21 @@ async function inspectRepoWithWorktrees(repoDir, workspaceRootSet, recentRepos) 
       6,
       async (wt) => {
         try {
+          const wtPath = resolve(wt.path);
           const [wtStat, wtGitStat] = await Promise.all([
-            stat(wt.path),
-            stat(join(wt.path, ".git"))
+            stat(wtPath),
+            stat(join(wtPath, ".git"))
           ]);
-          const isWorktree = wt.path !== mainWorktreePath || wtGitStat.isFile();
-          const activity = await inspectWorktreeActivity(wt.path, wtGitStat.isFile());
-          const isWorkspaceRoot = workspaceRootSet.has(wt.path);
-          const recentMs = recentRepos[wt.path] ?? 0;
+          const isWorktree = wtPath !== mainWorktreePath || wtGitStat.isFile();
+          const activity = await inspectWorktreeActivity(wtPath, wtGitStat.isFile());
+          const isWorkspaceRoot = workspaceRootSet.has(wtPath);
+          const recentMs = recentRepos[wtPath] ?? 0;
           const lastModifiedMs = Math.max(wtStat.mtimeMs, wtGitStat.mtimeMs);
           const lastActivityMs = Math.max(recentMs, activity.gitActivityMs, lastModifiedMs);
           const active = isWorkspaceRoot || activity.changedCount > 0;
           return {
-            path: wt.path,
-            name: basename(wt.path),
+            path: wtPath,
+            name: basename(wtPath),
             projectName: mainProjectName || baseProject,
             branch: wt.branch,
             isWorktree,
@@ -38434,8 +38465,33 @@ function createPrefsStore(dataDir) {
 }
 
 // src/server/mcp-server.ts
+var PLUGIN_VERSION = "1.1.2";
 var APP_URI = "ui://git-panel/app.html";
-var APP_MIME_TYPE = "text/html;profile=mcp-app";
+var APP_MIME_TYPE = L;
+var READ_ONLY_ANNOTATIONS = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false
+};
+var SAFE_WRITE_ANNOTATIONS = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false
+};
+var COMMIT_ANNOTATIONS = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: false,
+  openWorldHint: false
+};
+var DESTRUCTIVE_ANNOTATIONS = {
+  readOnlyHint: false,
+  destructiveHint: true,
+  idempotentHint: false,
+  openWorldHint: false
+};
 var APP_ONLY_META = {
   ui: { visibility: ["app"] }
 };
@@ -38448,19 +38504,23 @@ var ENTRYPOINT_META = {
     ]
   }
 };
+function isResolvedDir(value) {
+  return Boolean(value && value.length > 0 && value !== "${PLUGIN_DATA}");
+}
 function parseConfig(argv, env) {
   const currentDir = dirname2(fileURLToPath(import.meta.url));
-  let dataDir = join3(homedir2(), ".gemini", "antigravity", "plugin_data", "git-panel");
+  const envDataDir = env["PLUGIN_DATA"]?.trim();
+  let dataDir = isResolvedDir(envDataDir) ? envDataDir : join3(homedir2(), ".gemini", "antigravity", "plugin_data", "git-panel");
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i] ?? "";
     if (arg.startsWith("--data-dir=")) {
       const value = arg.slice("--data-dir=".length).trim();
-      if (value.length > 0) {
+      if (isResolvedDir(value)) {
         dataDir = value;
       }
     } else if (arg === "--data-dir") {
       const next = argv[i + 1]?.trim();
-      if (next) {
+      if (isResolvedDir(next)) {
         dataDir = next;
         i += 1;
       }
@@ -38468,8 +38528,24 @@ function parseConfig(argv, env) {
   }
   const htmlPath = env["GIT_PANEL_HTML"]?.trim() || join3(currentDir, "app.html");
   const rawScanDirs = env["GIT_PANEL_SCAN_DIRS"]?.trim() ?? "";
-  const scanDirs = rawScanDirs ? rawScanDirs.split(":").map((s) => s.trim()).filter(Boolean) : [];
+  const scanDirs = rawScanDirs ? rawScanDirs.split(delimiter).map((s) => s.trim()).filter(Boolean) : [];
   return { dataDir, htmlPath, scanDirs };
+}
+function formatStatusPlainText(status) {
+  const scopeLabel = status.scope === "branch" && status.baseBranch ? `branch vs ${status.baseBranch}` : status.scope;
+  const header = `${status.repoName} (${status.branch.head}, ${scopeLabel}): ${status.totalFiles} changed files (+${status.totalAdded} -${status.totalRemoved})`;
+  if (status.entries.length === 0) {
+    return header;
+  }
+  const preview = status.entries.slice(0, 30).map((entry) => {
+    const flags = [
+      entry.stagedKind ? `S:${entry.stagedKind[0]}` : null,
+      entry.unstagedKind ? `U:${entry.unstagedKind[0]}` : null
+    ].filter(Boolean).join(",");
+    return `- [${flags || "changed"}] ${entry.path}`;
+  });
+  const suffix = status.entries.length > preview.length ? [`... and ${status.entries.length - preview.length} more files`] : [];
+  return [header, ...preview, ...suffix].join("\n");
 }
 function errorResult(err) {
   const message = err instanceof Error ? err.message : String(err);
@@ -38496,7 +38572,7 @@ async function main() {
   const config2 = parseConfig(process.argv.slice(2), process.env);
   const prefsStore = createPrefsStore(config2.dataDir);
   const server = new McpServer(
-    { name: "git-panel", version: "1.1.1" },
+    { name: "git-panel", version: PLUGIN_VERSION },
     { capabilities: { resources: {}, tools: {} } }
   );
   server.registerResource(
@@ -38516,7 +38592,10 @@ async function main() {
           {
             uri: APP_URI,
             mimeType: APP_MIME_TYPE,
-            text: html
+            text: html,
+            _meta: {
+              ui: { prefersBorder: false }
+            }
           }
         ]
       };
@@ -38531,6 +38610,7 @@ async function main() {
         repoPath: external_exports.string().optional().describe("Optional path to a Git repository, worktree, or subdirectory."),
         scope: external_exports.enum(["uncommitted", "branch"]).optional().describe("Diff scope: uncommitted working-tree changes or branch diff against base.")
       },
+      annotations: READ_ONLY_ANNOTATIONS,
       _meta: ENTRYPOINT_META
     },
     async (args) => {
@@ -38567,7 +38647,37 @@ async function main() {
           activeRepo,
           recentRepos: nextRecent
         });
-        const summary = activeRepo ? `Opened Git Panel for ${basename2(activeRepo)}.` : "Opened Git Panel.";
+        const uiCap = H(server.server.getClientCapabilities());
+        const hasUi = Boolean(uiCap && (!uiCap.mimeTypes || uiCap.mimeTypes.includes(APP_MIME_TYPE)));
+        if (!hasUi) {
+          if (activeRepo) {
+            const status = await getRepoStatus(activeRepo, effectiveScope, effectivePrefs.baseBranch);
+            return {
+              content: [{ type: "text", text: formatStatusPlainText(status) }],
+              structuredContent: {
+                repos: [],
+                activeRepo,
+                prefs: effectivePrefs,
+                status
+              }
+            };
+          }
+          return {
+            content: [
+              {
+                type: "text",
+                text: "No Git repository found. Pass repoPath to inspect a repository."
+              }
+            ],
+            structuredContent: {
+              repos: [],
+              activeRepo: null,
+              prefs: effectivePrefs,
+              status: null
+            }
+          };
+        }
+        const summary = activeRepo ? `Opened Git Panel for ${basename2(activeRepo)} (${effectiveScope}).` : "Opened Git Panel.";
         return {
           content: [{ type: "text", text: summary }],
           structuredContent: {
@@ -38590,6 +38700,7 @@ async function main() {
       inputSchema: {
         extraPath: external_exports.string().optional()
       },
+      annotations: READ_ONLY_ANNOTATIONS,
       _meta: APP_ONLY_META
     },
     async (args) => {
@@ -38604,8 +38715,12 @@ async function main() {
           extraScanDirs: config2.scanDirs,
           recentRepos: prefs.recentRepos
         });
+        const summary = repos.length === 0 ? "0 repos" : [
+          `${repos.length} repos`,
+          ...repos.slice(0, 20).map((r) => `- ${r.name} (${r.branch}, ${r.changedCount} changed): ${r.path}`)
+        ].join("\n");
         return {
-          content: [{ type: "text", text: `${repos.length} repos` }],
+          content: [{ type: "text", text: summary }],
           structuredContent: { repos }
         };
       } catch (err) {
@@ -38623,6 +38738,7 @@ async function main() {
         scope: external_exports.enum(["uncommitted", "branch"]).default("uncommitted"),
         baseBranch: external_exports.string().nullable().optional()
       },
+      annotations: READ_ONLY_ANNOTATIONS,
       _meta: APP_ONLY_META
     },
     async (args) => {
@@ -38636,7 +38752,7 @@ async function main() {
           }
         });
         return {
-          content: [{ type: "text", text: `${status.totalFiles} files` }],
+          content: [{ type: "text", text: formatStatusPlainText(status) }],
           structuredContent: status
         };
       } catch (err) {
@@ -38652,6 +38768,7 @@ async function main() {
       inputSchema: {
         repoPath: external_exports.string()
       },
+      annotations: READ_ONLY_ANNOTATIONS,
       _meta: APP_ONLY_META
     },
     async (args) => {
@@ -38681,6 +38798,7 @@ async function main() {
         maxLinesPerFile: external_exports.number().int().min(0).default(400),
         maxFiles: external_exports.number().int().min(1).max(200).optional()
       },
+      annotations: READ_ONLY_ANNOTATIONS,
       _meta: APP_ONLY_META
     },
     async (args) => {
@@ -38712,6 +38830,7 @@ async function main() {
         repoPath: external_exports.string(),
         paths: external_exports.array(external_exports.string()).default([])
       },
+      annotations: SAFE_WRITE_ANNOTATIONS,
       _meta: APP_ONLY_META
     },
     async (args) => {
@@ -38735,6 +38854,7 @@ async function main() {
         repoPath: external_exports.string(),
         paths: external_exports.array(external_exports.string()).default([])
       },
+      annotations: SAFE_WRITE_ANNOTATIONS,
       _meta: APP_ONLY_META
     },
     async (args) => {
@@ -38759,6 +38879,7 @@ async function main() {
         patch: external_exports.string(),
         direction: external_exports.enum(["stage", "unstage", "discard"])
       },
+      annotations: DESTRUCTIVE_ANNOTATIONS,
       _meta: APP_ONLY_META
     },
     async (args) => {
@@ -38784,6 +38905,7 @@ async function main() {
         paths: external_exports.array(external_exports.string()).default([]),
         includeUntracked: external_exports.boolean().default(false)
       },
+      annotations: DESTRUCTIVE_ANNOTATIONS,
       _meta: APP_ONLY_META
     },
     async (args) => {
@@ -38811,6 +38933,7 @@ async function main() {
         amend: external_exports.boolean().default(false),
         stageAllTracked: external_exports.boolean().default(false)
       },
+      annotations: COMMIT_ANNOTATIONS,
       _meta: APP_ONLY_META
     },
     async (args) => {
@@ -38844,6 +38967,7 @@ async function main() {
         collapsedDirs: external_exports.array(external_exports.string()).optional(),
         commitDrafts: external_exports.record(external_exports.string(), external_exports.string()).optional()
       },
+      annotations: SAFE_WRITE_ANNOTATIONS,
       _meta: APP_ONLY_META
     },
     async (args) => {

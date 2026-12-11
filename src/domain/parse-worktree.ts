@@ -13,7 +13,7 @@ export type ParsedWorktree = {
  */
 export function parseWorktreeListPorcelain(raw: string): ReadonlyArray<ParsedWorktree> {
   const blocks = raw
-    .split(/\n\n+/)
+    .split(/(?:\r?\n){2,}/)
     .map((b) => b.trim())
     .filter((b) => b.length > 0);
 
@@ -27,7 +27,7 @@ export function parseWorktreeListPorcelain(raw: string): ReadonlyArray<ParsedWor
     let prunable = false;
     let bare = false;
 
-    for (const line of block.split("\n")) {
+    for (const line of block.split(/\r?\n/)) {
       if (line.startsWith("worktree ")) {
         path = line.slice("worktree ".length).trim();
       } else if (line.startsWith("HEAD ")) {

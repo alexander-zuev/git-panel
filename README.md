@@ -38,7 +38,7 @@ In narrow side-pane layouts (`< 760px`), Git Panel switches cleanly between the 
 
 ## Install
 
-Requires Node.js 22+ and Git. The repository ships prebuilt `dist/server.mjs` and `dist/app.html` bundles, so no build step is needed after install.
+Requires Git and Node.js 22+ (Antigravity App falls back to its bundled Node.js runtime automatically). The repository ships prebuilt `dist/server.mjs` and `dist/app.html` bundles, so no build step is needed after install.
 
 ### Option 1: Install with the Antigravity CLI (Recommended)
 
@@ -54,11 +54,23 @@ git clone https://github.com/alexander-zuev/git-panel.git ~/.gemini/config/plugi
 
 Antigravity discovers plugins under `~/.gemini/config/plugins/` automatically. Open **Git Panel** from the left sidebar (full two-pane layout), from the side pane **+ → Plugins → Git Panel** menu, or by typing `/git-panel` in any project conversation.
 
+## Included Components
+
+- **MCP App views (`ui://git-panel/app.html`):** Opens full-page from **Plugins** in the left sidebar (`global`) or beside the active conversation (`aux_pane`).
+- **MCP server (`git-panel_git`):** Exposes `open_git_panel` (returns plain-text Git status on Antigravity CLI and non-UI clients) plus app-only helpers for repository discovery, status, diffs, staging, hunks, restore, and commits.
+- **Slash skill (`/git-panel`):** Pre-targets the active conversation's workspace repository or worktree and opens Git Panel in the side pane.
+
+## Example Prompts
+
+- `Open Git Panel for the active repository`
+- `Show staged and unstaged changes in Git Panel`
+- `Open Git Panel to review the branch diff against main`
+
 ## Configuration
 
 By default, the repository switcher scans active MCP workspace roots plus existing `~/projects`, `~/code`, `~/dev`, `~/src`, and `~/workspace` directories (and expands all linked Git worktrees).
 
-To add extra scan directories, set `GIT_PANEL_SCAN_DIRS` (colon-separated paths) in `mcp_config.json`.
+To add extra scan directories, set `GIT_PANEL_SCAN_DIRS` in your environment (`:`-separated on macOS/Linux, `;`-separated on Windows). Avoid editing installed plugin files under `~/.gemini/config/plugins/git-panel`, because Antigravity replaces that folder on plugin updates.
 
 ## Keyboard Shortcuts
 
@@ -87,6 +99,7 @@ pnpm install
 pnpm typecheck
 pnpm build
 pnpm test
+pnpm validate
 ```
 
 ## License

@@ -87,6 +87,26 @@ export class InvalidRepoPathError extends Error {
   }
 }
 
+export class InvalidGitRefError extends Error {
+  readonly _tag = "InvalidGitRefError" as const;
+  readonly unsafeRef: string;
+
+  constructor(unsafeRef: string) {
+    super(`Invalid Git ref: ${unsafeRef}`);
+    this.unsafeRef = unsafeRef;
+  }
+}
+
+function isSafeGitRef(ref: string): boolean {
+  return (
+    ref.length > 0 &&
+    !ref.startsWith("-") &&
+    !/[\x00-\x20\x7f]/.test(ref) &&
+    !ref.includes("..") &&
+    !ref.includes("@{")
+  );
+}
+
 async function runGit(repoPath: string, args: ReadonlyArray<string>): Promise<string> {
   try {
     const result = await execFileAsync("git", [...args], {
@@ -113,18 +133,20 @@ async function runGit(repoPath: string, args: ReadonlyArray<string>): Promise<st
 async function resolveRepoDirs(
   candidatePath: string,
 ): Promise<{ readonly root: string; readonly gitDir: string }> {
-  const expanded = candidatePath.startsWith("~/")
-    ? join(homedir(), candidatePath.slice(2))
-    : candidatePath;
+  const expanded =
+    candidatePath.startsWith("~/") || candidatePath.startsWith("~\\")
+      ? join(homedir(), candidatePath.slice(2))
+      : candidatePath;
   const absolute = resolve(expanded);
   try {
     const out = await runGit(absolute, ["rev-parse", "--show-toplevel", "--git-dir"]);
-    const lines = out.trim().split("\n");
-    const root = lines[0]?.trim() ?? "";
+    const lines = out.trim().split(/\r?\n/);
+    const rawRoot = lines[0]?.trim() ?? "";
     const rawGitDir = lines[1]?.trim() ?? "";
-    if (!root) {
+    if (!rawRoot) {
       throw new RepoNotFoundError(candidatePath);
     }
+    const root = resolve(rawRoot);
     const gitDir = rawGitDir ? resolve(absolute, rawGitDir) : join(root, ".git");
     return { root, gitDir };
   } catch (err) {
@@ -232,7 +254,7 @@ async function listBaseBranchCandidates(repoRoot: string, currentHead: string): 
 
   const pushUnique = (ref: string): void => {
     const cleaned = ref.trim();
-    if (cleaned && cleaned !== currentHead && !seen.has(cleaned)) {
+    if (isSafeGitRef(cleaned) && cleaned !== currentHead && !seen.has(cleaned)) {
       seen.add(cleaned);
       candidates.push(cleaned);
     }
@@ -259,7 +281,7 @@ async function listBaseBranchCandidates(repoRoot: string, currentHead: string): 
   const allRefs =
     refsRes.status === "fulfilled"
       ? refsRes.value
-          .split("\n")
+          .split(/\r?\n/)
           .map((line) => line.trim())
           .filter((line) => line.length > 0 && line !== "origin/HEAD")
       : [];
@@ -311,10 +333,13 @@ export async function getRepoStatus(
         : (baseBranches[0] ?? null);
 
     if (resolvedBase && !parsed.branch.unborn) {
+      if (!isSafeGitRef(resolvedBase)) {
+        throw new InvalidGitRefError(resolvedBase);
+      }
       const range = `${resolvedBase}...HEAD`;
       const [nameStatusRaw, numstatRaw] = await Promise.all([
-        runGit(root, ["diff", "--name-status", "-z", range]),
-        runGit(root, ["diff", "--numstat", "-z", range]),
+        runGit(root, ["diff", "--name-status", "-z", range, "--"]),
+        runGit(root, ["diff", "--numstat", "-z", range, "--"]),
       ]);
       const branchStats = parseNumstatZ(numstatRaw);
       entries = parseBranchNameStatusZ(nameStatusRaw, branchStats);
@@ -511,6 +536,9 @@ export async function getProjectDiffs(
     }
 
     let resolvedBase = options.baseBranch;
+    if (resolvedBase && !isSafeGitRef(resolvedBase)) {
+      throw new InvalidGitRefError(resolvedBase);
+    }
     if (!resolvedBase) {
       const baseBranches = await listBaseBranchCandidates(root, parsedBranch.branch.head);
       resolvedBase = baseBranches[0] ?? null;
@@ -518,12 +546,16 @@ export async function getProjectDiffs(
     if (!resolvedBase) {
       return { diffs: [], totalDiffFiles: 0, omittedFiles: 0 };
     }
+    if (!isSafeGitRef(resolvedBase)) {
+      throw new InvalidGitRefError(resolvedBase);
+    }
 
     const nameStatusRaw = await runGit(root, [
       "diff",
       "--name-status",
       "-z",
       `${resolvedBase}...HEAD`,
+      "--",
     ]);
     const branchEntries = parseBranchNameStatusZ(nameStatusRaw, new Map());
     const kindByPath = new Map<string, ChangeKind>();
@@ -910,7 +942,8 @@ async function resolveScanDirs(extraScanDirs: ReadonlyArray<string>): Promise<Re
   const home = homedir();
 
   for (const dir of extraScanDirs) {
-    const expanded = dir.startsWith("~/") ? join(home, dir.slice(2)) : dir;
+    const expanded =
+      dir.startsWith("~/") || dir.startsWith("~\\") ? join(home, dir.slice(2)) : dir;
     dirs.add(resolve(expanded));
   }
 
@@ -1025,7 +1058,7 @@ async function inspectRepoWithWorktrees(
     const out = await runGit(repoDir, ["worktree", "list", "--porcelain"]);
     const worktrees = parseWorktreeListPorcelain(out);
 
-    const mainWorktreePath = worktrees[0]?.path ?? repoDir;
+    const mainWorktreePath = worktrees[0]?.path ? resolve(worktrees[0].path) : resolve(repoDir);
     const mainProjectName = basename(mainWorktreePath);
 
     const validWorktrees = worktrees.filter((wt) => !wt.prunable && !wt.bare);
@@ -1034,21 +1067,22 @@ async function inspectRepoWithWorktrees(
       6,
       async (wt): Promise<RepoDescriptor | null> => {
         try {
+          const wtPath = resolve(wt.path);
           const [wtStat, wtGitStat] = await Promise.all([
-            stat(wt.path),
-            stat(join(wt.path, ".git")),
+            stat(wtPath),
+            stat(join(wtPath, ".git")),
           ]);
-          const isWorktree = wt.path !== mainWorktreePath || wtGitStat.isFile();
-          const activity = await inspectWorktreeActivity(wt.path, wtGitStat.isFile());
-          const isWorkspaceRoot = workspaceRootSet.has(wt.path);
-          const recentMs = recentRepos[wt.path] ?? 0;
+          const isWorktree = wtPath !== mainWorktreePath || wtGitStat.isFile();
+          const activity = await inspectWorktreeActivity(wtPath, wtGitStat.isFile());
+          const isWorkspaceRoot = workspaceRootSet.has(wtPath);
+          const recentMs = recentRepos[wtPath] ?? 0;
           const lastModifiedMs = Math.max(wtStat.mtimeMs, wtGitStat.mtimeMs);
           const lastActivityMs = Math.max(recentMs, activity.gitActivityMs, lastModifiedMs);
           const active = isWorkspaceRoot || activity.changedCount > 0;
 
           return {
-            path: wt.path,
-            name: basename(wt.path),
+            path: wtPath,
+            name: basename(wtPath),
             projectName: mainProjectName || baseProject,
             branch: wt.branch,
             isWorktree,

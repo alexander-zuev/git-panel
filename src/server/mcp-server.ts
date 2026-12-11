@@ -1,10 +1,12 @@
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { getUiCapability, RESOURCE_MIME_TYPE } from "@modelcontextprotocol/ext-apps/server";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
+import type { RepoStatusPayload } from "../domain/git-types.ts";
 import {
   applyHunkPatch,
   commitChanges,
@@ -19,8 +21,37 @@ import {
 } from "../infrastructure/git-cli.ts";
 import { createPrefsStore } from "../infrastructure/prefs-store.ts";
 
+const PLUGIN_VERSION = "1.1.2";
 const APP_URI = "ui://git-panel/app.html";
-const APP_MIME_TYPE = "text/html;profile=mcp-app";
+const APP_MIME_TYPE = RESOURCE_MIME_TYPE;
+
+const READ_ONLY_ANNOTATIONS = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+} as const;
+
+const SAFE_WRITE_ANNOTATIONS = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+} as const;
+
+const COMMIT_ANNOTATIONS = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: false,
+  openWorldHint: false,
+} as const;
+
+const DESTRUCTIVE_ANNOTATIONS = {
+  readOnlyHint: false,
+  destructiveHint: true,
+  idempotentHint: false,
+  openWorldHint: false,
+} as const;
 
 const APP_ONLY_META = {
   ui: { visibility: ["app"] },
@@ -42,20 +73,27 @@ type ServerConfig = {
   readonly scanDirs: ReadonlyArray<string>;
 };
 
+function isResolvedDir(value: string | undefined): value is string {
+  return Boolean(value && value.length > 0 && value !== "${PLUGIN_DATA}");
+}
+
 function parseConfig(argv: ReadonlyArray<string>, env: NodeJS.ProcessEnv): ServerConfig {
   const currentDir = dirname(fileURLToPath(import.meta.url));
-  let dataDir = join(homedir(), ".gemini", "antigravity", "plugin_data", "git-panel");
+  const envDataDir = env["PLUGIN_DATA"]?.trim();
+  let dataDir = isResolvedDir(envDataDir)
+    ? envDataDir
+    : join(homedir(), ".gemini", "antigravity", "plugin_data", "git-panel");
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i] ?? "";
     if (arg.startsWith("--data-dir=")) {
       const value = arg.slice("--data-dir=".length).trim();
-      if (value.length > 0) {
+      if (isResolvedDir(value)) {
         dataDir = value;
       }
     } else if (arg === "--data-dir") {
       const next = argv[i + 1]?.trim();
-      if (next) {
+      if (isResolvedDir(next)) {
         dataDir = next;
         i += 1;
       }
@@ -66,11 +104,36 @@ function parseConfig(argv: ReadonlyArray<string>, env: NodeJS.ProcessEnv): Serve
   const rawScanDirs = env["GIT_PANEL_SCAN_DIRS"]?.trim() ?? "";
   const scanDirs = rawScanDirs
     ? rawScanDirs
-        .split(":")
+        .split(delimiter)
         .map((s) => s.trim())
         .filter(Boolean)
     : [];
   return { dataDir, htmlPath, scanDirs };
+}
+
+function formatStatusPlainText(status: RepoStatusPayload): string {
+  const scopeLabel =
+    status.scope === "branch" && status.baseBranch
+      ? `branch vs ${status.baseBranch}`
+      : status.scope;
+  const header = `${status.repoName} (${status.branch.head}, ${scopeLabel}): ${status.totalFiles} changed files (+${status.totalAdded} -${status.totalRemoved})`;
+  if (status.entries.length === 0) {
+    return header;
+  }
+  const preview = status.entries.slice(0, 30).map((entry) => {
+    const flags = [
+      entry.stagedKind ? `S:${entry.stagedKind[0]}` : null,
+      entry.unstagedKind ? `U:${entry.unstagedKind[0]}` : null,
+    ]
+      .filter(Boolean)
+      .join(",");
+    return `- [${flags || "changed"}] ${entry.path}`;
+  });
+  const suffix =
+    status.entries.length > preview.length
+      ? [`... and ${status.entries.length - preview.length} more files`]
+      : [];
+  return [header, ...preview, ...suffix].join("\n");
 }
 
 function errorResult(err: unknown) {
@@ -101,7 +164,7 @@ async function main(): Promise<void> {
   const prefsStore = createPrefsStore(config.dataDir);
 
   const server = new McpServer(
-    { name: "git-panel", version: "1.1.1" },
+    { name: "git-panel", version: PLUGIN_VERSION },
     { capabilities: { resources: {}, tools: {} } },
   );
 
@@ -123,6 +186,9 @@ async function main(): Promise<void> {
             uri: APP_URI,
             mimeType: APP_MIME_TYPE,
             text: html,
+            _meta: {
+              ui: { prefersBorder: false },
+            },
           },
         ],
       };
@@ -145,6 +211,7 @@ async function main(): Promise<void> {
           .optional()
           .describe("Diff scope: uncommitted working-tree changes or branch diff against base."),
       },
+      annotations: READ_ONLY_ANNOTATIONS,
       _meta: ENTRYPOINT_META,
     },
     async (args) => {
@@ -186,11 +253,42 @@ async function main(): Promise<void> {
           recentRepos: nextRecent,
         });
 
+        const uiCap = getUiCapability(server.server.getClientCapabilities());
+        const hasUi = Boolean(uiCap && (!uiCap.mimeTypes || uiCap.mimeTypes.includes(APP_MIME_TYPE)));
+        if (!hasUi) {
+          if (activeRepo) {
+            const status = await getRepoStatus(activeRepo, effectiveScope, effectivePrefs.baseBranch);
+            return {
+              content: [{ type: "text", text: formatStatusPlainText(status) }],
+              structuredContent: {
+                repos: [],
+                activeRepo,
+                prefs: effectivePrefs,
+                status,
+              },
+            };
+          }
+          return {
+            content: [
+              {
+                type: "text",
+                text: "No Git repository found. Pass repoPath to inspect a repository.",
+              },
+            ],
+            structuredContent: {
+              repos: [],
+              activeRepo: null,
+              prefs: effectivePrefs,
+              status: null,
+            },
+          };
+        }
+
         const summary = activeRepo
-          ? `Opened Git Panel for ${basename(activeRepo)}.`
+          ? `Opened Git Panel for ${basename(activeRepo)} (${effectiveScope}).`
           : "Opened Git Panel.";
 
-        // Return fast so the host mounts the UI immediately; the app hydrates repos and status asynchronously.
+        // Return fast on UI hosts so the iframe mounts immediately; the app hydrates asynchronously.
         return {
           content: [{ type: "text", text: summary }],
           structuredContent: {
@@ -214,6 +312,7 @@ async function main(): Promise<void> {
       inputSchema: {
         extraPath: z.string().optional(),
       },
+      annotations: READ_ONLY_ANNOTATIONS,
       _meta: APP_ONLY_META,
     },
     async (args) => {
@@ -228,8 +327,17 @@ async function main(): Promise<void> {
           extraScanDirs: config.scanDirs,
           recentRepos: prefs.recentRepos,
         });
+        const summary =
+          repos.length === 0
+            ? "0 repos"
+            : [
+                `${repos.length} repos`,
+                ...repos
+                  .slice(0, 20)
+                  .map((r) => `- ${r.name} (${r.branch}, ${r.changedCount} changed): ${r.path}`),
+              ].join("\n");
         return {
-          content: [{ type: "text", text: `${repos.length} repos` }],
+          content: [{ type: "text", text: summary }],
           structuredContent: { repos },
         };
       } catch (err) {
@@ -248,6 +356,7 @@ async function main(): Promise<void> {
         scope: z.enum(["uncommitted", "branch"]).default("uncommitted"),
         baseBranch: z.string().nullable().optional(),
       },
+      annotations: READ_ONLY_ANNOTATIONS,
       _meta: APP_ONLY_META,
     },
     async (args) => {
@@ -261,7 +370,7 @@ async function main(): Promise<void> {
           },
         });
         return {
-          content: [{ type: "text", text: `${status.totalFiles} files` }],
+          content: [{ type: "text", text: formatStatusPlainText(status) }],
           structuredContent: status,
         };
       } catch (err) {
@@ -278,6 +387,7 @@ async function main(): Promise<void> {
       inputSchema: {
         repoPath: z.string(),
       },
+      annotations: READ_ONLY_ANNOTATIONS,
       _meta: APP_ONLY_META,
     },
     async (args) => {
@@ -308,6 +418,7 @@ async function main(): Promise<void> {
         maxLinesPerFile: z.number().int().min(0).default(400),
         maxFiles: z.number().int().min(1).max(200).optional(),
       },
+      annotations: READ_ONLY_ANNOTATIONS,
       _meta: APP_ONLY_META,
     },
     async (args) => {
@@ -340,6 +451,7 @@ async function main(): Promise<void> {
         repoPath: z.string(),
         paths: z.array(z.string()).default([]),
       },
+      annotations: SAFE_WRITE_ANNOTATIONS,
       _meta: APP_ONLY_META,
     },
     async (args) => {
@@ -364,6 +476,7 @@ async function main(): Promise<void> {
         repoPath: z.string(),
         paths: z.array(z.string()).default([]),
       },
+      annotations: SAFE_WRITE_ANNOTATIONS,
       _meta: APP_ONLY_META,
     },
     async (args) => {
@@ -389,6 +502,7 @@ async function main(): Promise<void> {
         patch: z.string(),
         direction: z.enum(["stage", "unstage", "discard"]),
       },
+      annotations: DESTRUCTIVE_ANNOTATIONS,
       _meta: APP_ONLY_META,
     },
     async (args) => {
@@ -420,6 +534,7 @@ async function main(): Promise<void> {
         paths: z.array(z.string()).default([]),
         includeUntracked: z.boolean().default(false),
       },
+      annotations: DESTRUCTIVE_ANNOTATIONS,
       _meta: APP_ONLY_META,
     },
     async (args) => {
@@ -448,6 +563,7 @@ async function main(): Promise<void> {
         amend: z.boolean().default(false),
         stageAllTracked: z.boolean().default(false),
       },
+      annotations: COMMIT_ANNOTATIONS,
       _meta: APP_ONLY_META,
     },
     async (args) => {
@@ -482,6 +598,7 @@ async function main(): Promise<void> {
         collapsedDirs: z.array(z.string()).optional(),
         commitDrafts: z.record(z.string(), z.string()).optional(),
       },
+      annotations: SAFE_WRITE_ANNOTATIONS,
       _meta: APP_ONLY_META,
     },
     async (args) => {
